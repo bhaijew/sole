@@ -483,6 +483,60 @@ export async function syncMenuFromCloud(forcedShopId?: number | string): Promise
 }
 
 /**
+ * Verify a branch's live session validity (status + session_revoked_at) against Cloud Supabase.
+ * Caches latest state in local SQLite settings so offline restarts also honor suspensions/revocations.
+ */
+export async function checkShopSessionValidity(
+  shopId: number | string | null,
+  issuedAtMs?: number
+): Promise<{
+  valid: boolean;
+  reason?: 'suspended' | 'revoked';
+  status?: string;
+  session_revoked_at?: string | null;
+}> {
+  if (!shopId) return { valid: true };
+  const numericShopId = Number(shopId);
+  if (isNaN(numericShopId)) return { valid: true };
+
+  let status = getSetting(`cloud_shop_status_${numericShopId}`, 'active');
+  let revokedAt: string | null = getSetting(`cloud_session_revoked_at_${numericShopId}`, '') || null;
+
+  const client = getSupabaseClient();
+  if (client) {
+    try {
+      const { data, error } = await client
+        .from('shops')
+        .select('id, status, session_revoked_at')
+        .eq('id', numericShopId)
+        .maybeSingle();
+
+      if (!error && data) {
+        status = data.status || 'active';
+        revokedAt = (data as any).session_revoked_at || null;
+        setSetting(`cloud_shop_status_${numericShopId}`, status);
+        setSetting(`cloud_session_revoked_at_${numericShopId}`, revokedAt || '');
+      }
+    } catch (err: any) {
+      console.warn('[CloudSync] checkShopSessionValidity offline/fallback:', err?.message);
+    }
+  }
+
+  if (status === 'suspended') {
+    return { valid: false, reason: 'suspended', status, session_revoked_at: revokedAt };
+  }
+
+  if (revokedAt && issuedAtMs) {
+    const revokedMs = new Date(revokedAt).getTime();
+    if (!isNaN(revokedMs) && issuedAtMs < revokedMs) {
+      return { valid: false, reason: 'revoked', status, session_revoked_at: revokedAt };
+    }
+  }
+
+  return { valid: true, status, session_revoked_at: revokedAt };
+}
+
+/**
  * Direct lookup of staff or shop owner across Supabase by PIN
  */
 export async function findStaffByPinInCloud(pin: string): Promise<{
@@ -491,6 +545,7 @@ export async function findStaffByPinInCloud(pin: string): Promise<{
   role: string;
   shop_id: number;
   email?: string;
+  suspended?: boolean;
 } | null> {
   const client = getSupabaseClient();
   if (!client) return null;
@@ -498,41 +553,62 @@ export async function findStaffByPinInCloud(pin: string): Promise<{
   try {
     const trimmedPin = String(pin).trim();
 
-    // 1. Look in pos_staff
+    // 1. Look in pos_staff (only active staff assigned to a branch)
     const { data: staffList, error } = await client
       .from('pos_staff')
       .select('id, name, full_name, email, role, pin, shop_id, is_active, has_pos_access')
       .eq('pin', trimmedPin)
       .eq('is_active', true)
       .eq('has_pos_access', true)
-      .limit(1);
+      .limit(5);
 
     if (!error && staffList && staffList.length > 0) {
-      const s = staffList[0];
-      return {
-        id: `cloud_staff_${s.id}`,
-        name: s.name || s.full_name || 'Staff Member',
-        role: s.role || 'cashier',
-        shop_id: s.shop_id ? Number(s.shop_id) : 4,
-        email: s.email || undefined,
-      };
+      // Prioritize staff with explicit shop_id
+      const s = staffList.find((row: any) => row.shop_id != null) || staffList[0];
+      const staffShopId = s.shop_id ? Number(s.shop_id) : null;
+      if (staffShopId) {
+        const { data: shopRow } = await client
+          .from('shops')
+          .select('id, status')
+          .eq('id', staffShopId)
+          .maybeSingle();
+        if (shopRow && shopRow.status === 'suspended') {
+          return {
+            id: `cloud_staff_${s.id}`,
+            name: s.name || s.full_name || 'Staff Member',
+            role: s.role || 'cashier',
+            shop_id: staffShopId,
+            email: s.email || undefined,
+            suspended: true,
+          };
+        }
+      }
+      if (staffShopId) {
+        return {
+          id: `cloud_staff_${s.id}`,
+          name: s.name || s.full_name || 'Staff Member',
+          role: s.role || 'cashier',
+          shop_id: staffShopId,
+          email: s.email || undefined,
+        };
+      }
     }
 
-    // 2. Look in shops table for owner
+    // 2. Look in shops table for owner (match pos_pin or password)
     const { data: shops } = await client
       .from('shops')
-      .select('id, name, owner_name, owner_email, status, password')
-      .eq('status', 'active');
+      .select('id, name, owner_name, owner_email, status, password, pos_pin');
 
     if (shops) {
-      for (const sh of shops) {
-        if (sh.password === trimmedPin) {
+      for (const sh of shops as any[]) {
+        if ((sh.pos_pin && String(sh.pos_pin) === trimmedPin) || (sh.password && String(sh.password) === trimmedPin)) {
           return {
             id: `cloud_shop_owner_${sh.id}`,
             name: `${sh.owner_name} (Owner)`,
             role: 'owner',
             shop_id: Number(sh.id),
             email: sh.owner_email,
+            suspended: sh.status === 'suspended',
           };
         }
       }
@@ -624,31 +700,45 @@ export async function syncStaffFromCloud(): Promise<{
       console.warn('[CloudSync] Staff sync pos_staff note:', e.message);
     }
 
-    // Method 1b: Ensure active shops' owners from `shops` table are provisioned
+    // Method 1b: Ensure active shops' owners from `shops` table are provisioned & suspended shops deactivated
     try {
-      const { data: allShops } = await client.from('shops').select('id, name, owner_name, owner_email, status, password');
+      const { data: allShops } = await client.from('shops').select('id, name, owner_name, owner_email, status, password, pos_pin, session_revoked_at');
       if (allShops && allShops.length > 0) {
-        for (const cs of allShops) {
+        for (const cs of allShops as any[]) {
           const ownerId = `cloud_shop_owner_${cs.id}`;
           const ownerName = `${cs.owner_name} (Owner)`;
           const ownerEmail = cs.owner_email || `shop_${cs.id}_owner@pos.local`;
           const ownerIsActive = cs.status === 'active' ? 1 : 0;
 
-          // If owner already has an entry in pos_staff with shop_id, don't create duplicate
+          // Cache shop status & session revocation timestamp locally
+          setSetting(`cloud_shop_status_${cs.id}`, cs.status || 'active');
+          setSetting(`cloud_session_revoked_at_${cs.id}`, cs.session_revoked_at || '');
+
+          // If shop is suspended, immediately deactivate ALL local users belonging to this shop
+          if (cs.status === 'suspended') {
+            db.prepare("UPDATE users SET is_active = 0, updated_at = datetime('now') WHERE shop_id = ?").run(cs.id);
+          }
+
+          // If owner already has an entry in pos_staff with shop_id, sync pin & active flag instead of skipping
           const alreadyInStaff = db.prepare("SELECT id, pin FROM users WHERE shop_id = ? AND role = 'owner'").get(cs.id) as any;
           if (alreadyInStaff) {
+            const syncedPin = cs.pos_pin ? String(cs.pos_pin) : alreadyInStaff.pin;
+            db.prepare("UPDATE users SET pin = ?, is_active = ?, updated_at = datetime('now') WHERE id = ?")
+              .run(syncedPin, ownerIsActive, alreadyInStaff.id);
             continue;
           }
 
           const existingUser = db.prepare('SELECT id, pin FROM users WHERE id = ? OR email = ?').get(ownerId, ownerEmail) as any;
-          const ownerPin = existingUser?.pin || (cs.password && String(cs.password).length === 4 ? String(cs.password) : '1234');
+          const ownerPin = (cs.pos_pin && String(cs.pos_pin).trim())
+            ? String(cs.pos_pin).trim()
+            : (existingUser?.pin || (cs.password && String(cs.password).length === 4 ? String(cs.password) : '1234'));
           const pwd = bcrypt.hashSync(ownerPin, 10);
 
           if (existingUser) {
             db.prepare(`
-              UPDATE users SET name = ?, email = ?, role = 'owner', is_active = ?, shop_id = ?, updated_at = datetime('now')
+              UPDATE users SET name = ?, email = ?, role = 'owner', pin = ?, is_active = ?, shop_id = ?, updated_at = datetime('now')
               WHERE id = ?
-            `).run(ownerName, ownerEmail, ownerIsActive, cs.id, existingUser.id);
+            `).run(ownerName, ownerEmail, ownerPin, ownerIsActive, cs.id, existingUser.id);
           } else {
             db.prepare(`
               INSERT INTO users (id, name, email, password, role, pin, is_active, shop_id, created_at, updated_at)
@@ -2134,6 +2224,43 @@ export function startRealtimeOrderListener(): void {
           broadcastCloudEvent('tables-updated');
         } catch (e) {
           console.error('[CloudSync] Realtime restaurant_tables sync error:', e);
+        }
+      })
+      .on('postgres_changes', { event: 'UPDATE', schema: 'public', table: 'shops' }, async (payload) => {
+        const updated: any = payload?.new;
+        if (!updated || !updated.id) return;
+        try {
+          const activeShopId = getSetting('cloud_shop_id', '');
+          const updatedIdStr = String(updated.id);
+          const nextStatus = updated.status || 'active';
+          const nextRevokedAt = updated.session_revoked_at || '';
+          const prevRevokedAt = getSetting(`cloud_session_revoked_at_${updatedIdStr}`, '');
+
+          setSetting(`cloud_shop_status_${updatedIdStr}`, nextStatus);
+          setSetting(`cloud_session_revoked_at_${updatedIdStr}`, nextRevokedAt);
+
+          // Always re-sync staff so changed PINs or suspended status apply locally immediately
+          syncStaffFromCloud().catch(() => {});
+
+          if (!activeShopId || activeShopId === updatedIdStr) {
+            if (nextStatus === 'suspended') {
+              console.log(`[CloudSync] Realtime SUSPENDED received for Shop #${updatedIdStr}! Broadcasting force logout...`);
+              broadcastCloudEvent('shop-session-revoked', {
+                shopId: Number(updated.id),
+                reason: 'suspended',
+                revokedAt: nextRevokedAt || new Date().toISOString(),
+              });
+            } else if (nextRevokedAt && nextRevokedAt !== prevRevokedAt) {
+              console.log(`[CloudSync] Realtime FORCE LOGOUT received for Shop #${updatedIdStr} (${nextRevokedAt})! Broadcasting...`);
+              broadcastCloudEvent('shop-session-revoked', {
+                shopId: Number(updated.id),
+                reason: 'revoked',
+                revokedAt: nextRevokedAt,
+              });
+            }
+          }
+        } catch (e) {
+          console.error('[CloudSync] Realtime shops update error:', e);
         }
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'pos_staff' }, async (payload) => {

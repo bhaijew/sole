@@ -75,6 +75,22 @@ router.post('/login', async (req: Request, res: Response) => {
     // Auto-switch branch if user belongs to another branch
     const currentShopRow = db.prepare("SELECT value FROM settings WHERE key = 'cloud_shop_id'").get() as any;
     const currentShopId = currentShopRow?.value ? Number(currentShopRow.value) : null;
+    const targetShopId = user.shop_id ? Number(user.shop_id) : currentShopId;
+
+    if (targetShopId) {
+      try {
+        const { checkShopSessionValidity } = await import('../services/cloud-sync');
+        const validity = await checkShopSessionValidity(targetShopId);
+        if (!validity.valid && validity.reason === 'suspended') {
+          return res.status(403).json({
+            error: 'Access Suspended: This branch has been paused by the administrator. Please contact support.',
+          });
+        }
+      } catch (vErr) {
+        console.warn('[Auth] Shop status check warning on login:', vErr);
+      }
+    }
+
     if (user.shop_id && (!currentShopId || Number(user.shop_id) !== Number(currentShopId))) {
       try {
         console.log(`[Auth] User ${user.name} belongs to Shop #${user.shop_id} (active: #${currentShopId}). Switching branch automatically...`);
@@ -85,8 +101,9 @@ router.post('/login', async (req: Request, res: Response) => {
       }
     }
 
+    const issuedAtMs = Date.now();
     const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role },
+      { userId: user.id, email: user.email, role: user.role, shopId: targetShopId || null, issuedAtMs },
       getJwtSecret(),
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -128,6 +145,23 @@ router.post('/pin-login', async (req: Request, res: Response) => {
     const currentShopRow = db.prepare("SELECT value FROM settings WHERE key = 'cloud_shop_id'").get() as any;
     const currentShopId = currentShopRow?.value ? Number(currentShopRow.value) : null;
 
+    // Proactively verify live cloud PIN & sync staff when online so changed/revoked PINs cannot bypass via stale SQLite cache
+    try {
+      const { findStaffByPinInCloud, selectCloudShop, syncStaffFromCloud } = await import('../services/cloud-sync');
+      await syncStaffFromCloud();
+      const cloudMatch = await findStaffByPinInCloud(trimmedPin);
+      if (cloudMatch?.suspended) {
+        return res.status(403).json({
+          error: 'Access Suspended: This branch has been paused by the administrator. Please contact support.',
+        });
+      }
+      if (cloudMatch && cloudMatch.shop_id && (!currentShopId || Number(cloudMatch.shop_id) !== Number(currentShopId))) {
+        await selectCloudShop(cloudMatch.shop_id);
+      }
+    } catch (liveSyncErr) {
+      console.warn('[Auth] Live cloud sync skipped on PIN login (offline mode):', liveSyncErr);
+    }
+
     let user: any = null;
 
     if (userId) {
@@ -149,40 +183,27 @@ router.post('/pin-login', async (req: Request, res: Response) => {
       user = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1').get(trimmedPin) as any;
     }
 
-    // 3. If not found locally, query live cloud directly (handles newly created shops & staff)
-    if (!user) {
-      try {
-        const { findStaffByPinInCloud, selectCloudShop, syncStaffFromCloud } = await import('../services/cloud-sync');
-        const cloudMatch = await findStaffByPinInCloud(trimmedPin);
-
-        if (cloudMatch) {
-          console.log(`[Auth] Direct cloud PIN match for ${cloudMatch.name} (Shop #${cloudMatch.shop_id})`);
-          if (cloudMatch.shop_id && (!currentShopId || Number(cloudMatch.shop_id) !== Number(currentShopId))) {
-            await selectCloudShop(cloudMatch.shop_id);
-          } else {
-            await syncStaffFromCloud();
-          }
-          user = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1').get(trimmedPin) as any;
-        } else {
-          // Fallback: sync all staff once
-          await syncStaffFromCloud();
-          if (userId) {
-            user = db.prepare('SELECT * FROM users WHERE id = ? AND pin = ? AND is_active = 1').get(String(userId), trimmedPin);
-          }
-          if (!user) {
-            user = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1').get(trimmedPin) as any;
-          }
-        }
-      } catch (syncErr) {
-        console.warn('[Auth] Live staff sync on PIN fallback error:', syncErr);
-      }
-    }
-
     if (!user) {
       return res.status(401).json({ error: 'Invalid PIN or user is deactivated' });
     }
 
-    // 4. If the authenticated user belongs to another shop than active terminal shop, auto-switch branch!
+    // 4. Verify branch is NOT suspended before issuing session token
+    const targetShopId = user.shop_id ? Number(user.shop_id) : currentShopId;
+    if (targetShopId) {
+      try {
+        const { checkShopSessionValidity } = await import('../services/cloud-sync');
+        const validity = await checkShopSessionValidity(targetShopId);
+        if (!validity.valid && validity.reason === 'suspended') {
+          return res.status(403).json({
+            error: 'Access Suspended: This branch has been paused by the administrator. Please contact support.',
+          });
+        }
+      } catch (vErr) {
+        console.warn('[Auth] Shop status check warning on PIN login:', vErr);
+      }
+    }
+
+    // 5. If the authenticated user belongs to another shop than active terminal shop, auto-switch branch!
     if (user.shop_id && (!currentShopId || Number(user.shop_id) !== Number(currentShopId))) {
       try {
         console.log(`[Auth] User ${user.name} belongs to Shop #${user.shop_id} (active: #${currentShopId}). Switching branch automatically...`);
@@ -193,8 +214,9 @@ router.post('/pin-login', async (req: Request, res: Response) => {
       }
     }
 
+    const issuedAtMs = Date.now();
     const token = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role },
+      { userId: user.id, email: user.email, role: user.role, shopId: targetShopId || null, issuedAtMs },
       getJwtSecret(),
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -343,9 +365,10 @@ router.post('/tenants/select', (req: Request, res: Response) => {
 
     const tenant = buildLocalTenant(db, user.role);
 
-    // Re-issue token with tenant context embedded (same payload — desktop is single-tenant)
+    // Re-issue token preserving original issuedAtMs so session revocation still applies
+    const preservedIssuedAtMs = decoded.issuedAtMs || (decoded.iat ? decoded.iat * 1000 : Date.now());
     const newToken = jwt.sign(
-      { userId: user.id, email: user.email, role: user.role, tenantId: 1 },
+      { userId: user.id, email: user.email, role: user.role, shopId: user.shop_id || decoded.shopId || tenant.shop_id || null, issuedAtMs: preservedIssuedAtMs, tenantId: 1 },
       getJwtSecret(),
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -377,8 +400,9 @@ router.post('/refresh', (req: Request, res: Response) => {
 
     const token = authHeader.split(' ')[1];
     const decoded = jwt.verify(token, getJwtSecret()) as any;
+    const preservedIssuedAtMs = decoded.issuedAtMs || (decoded.iat ? decoded.iat * 1000 : Date.now());
     const newToken = jwt.sign(
-      { userId: decoded.userId, email: decoded.email, role: decoded.role, tenantId: decoded.tenantId },
+      { userId: decoded.userId, email: decoded.email, role: decoded.role, shopId: decoded.shopId || null, issuedAtMs: preservedIssuedAtMs, tenantId: decoded.tenantId },
       getJwtSecret(),
       { expiresIn: JWT_EXPIRES_IN }
     );
@@ -390,6 +414,49 @@ router.post('/refresh', (req: Request, res: Response) => {
     });
   } catch {
     res.status(401).json({ error: 'Invalid token' });
+  }
+});
+
+// ── GET /api/auth/session-status ─────────────────────────────────────────────
+// Live cloud + local session check for Force Logout & Branch Suspension enforcement
+
+router.get('/session-status', async (req: Request, res: Response) => {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader?.startsWith('Bearer ')) {
+      return res.json({ valid: false, reason: 'expired' });
+    }
+
+    const token = authHeader.split(' ')[1];
+    let decoded: any;
+    try {
+      decoded = jwt.verify(token, getJwtSecret());
+    } catch {
+      return res.json({ valid: false, reason: 'expired' });
+    }
+
+    const db = getDatabase();
+    const user = db.prepare('SELECT id, is_active, shop_id FROM users WHERE id = ?').get(decoded.userId) as any;
+    if (user && Number(user.is_active) === 0) {
+      return res.json({ valid: false, reason: 'deactivated' });
+    }
+
+    const currentShopRow = db.prepare("SELECT value FROM settings WHERE key = 'cloud_shop_id'").get() as any;
+    const targetShopId = decoded.shopId || user?.shop_id || (currentShopRow?.value ? Number(currentShopRow.value) : null);
+    const issuedAtMs = decoded.issuedAtMs || (decoded.iat ? decoded.iat * 1000 : 0);
+
+    if (targetShopId) {
+      const { checkShopSessionValidity } = await import('../services/cloud-sync');
+      const result = await checkShopSessionValidity(targetShopId, issuedAtMs);
+      if (!result.valid) {
+        return res.json({ valid: false, reason: result.reason || 'revoked', shopId: targetShopId });
+      }
+    }
+
+    return res.json({ valid: true, shopId: targetShopId });
+  } catch (err: any) {
+    console.warn('[Auth] session-status check warning:', err?.message);
+    return res.json({ valid: true });
   }
 });
 

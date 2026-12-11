@@ -32,6 +32,7 @@ function LoginContent() {
   const [loading, setLoading] = useState(false);
   const [showTenantSelect, setShowTenantSelect] = useState(false);
   const [branchName, setBranchName] = useState<string>('');
+  const logoutReason = searchParams.get('reason');
 
   useEffect(() => {
     loadFromStorage();
@@ -184,6 +185,21 @@ function LoginContent() {
     <div className="min-h-screen w-screen overflow-hidden flex items-center justify-center bg-gradient-to-br from-slate-950 via-slate-900 to-slate-950 p-4 select-none">
       <div className="w-full max-w-md">
         <Card className="border-slate-800 shadow-2xl overflow-hidden rounded-2xl bg-slate-900/95 text-slate-100 backdrop-blur-md">
+          {/* Force-Logout / Suspended Alert Banner */}
+          {logoutReason && (
+            <div
+              className={`mx-5 mt-4 px-3.5 py-2.5 rounded-xl border text-xs font-semibold ${
+                logoutReason === 'suspended'
+                  ? 'bg-red-500/15 border-red-500/40 text-red-200'
+                  : 'bg-amber-500/15 border-amber-500/40 text-amber-200'
+              }`}
+            >
+              {logoutReason === 'suspended'
+                ? 'Access Suspended: This branch has been paused by the administrator. Please contact support.'
+                : 'Session Expired: Your password/PIN was updated or reset by the administrator. Please sign in again.'}
+            </div>
+          )}
+
           {/* Top Brand & Status Bar */}
           <div className="px-5 py-4 border-b border-slate-800 flex items-center justify-between bg-slate-950/60">
             <div className="flex items-center gap-3">

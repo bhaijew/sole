@@ -44,6 +44,8 @@ export default function CloudSyncStatus() {
         } else if (data.event === 'order-status-updated') {
           window.dispatchEvent(new Event('flo:order-status-updated'));
           window.dispatchEvent(new Event('flo:order-synced'));
+        } else if (data.event === 'shop-session-revoked') {
+          window.dispatchEvent(new CustomEvent('flo:session-revoked', { detail: data }));
         } else if (data.event === 'connection-status') {
           fetchStatus();
         }
@@ -72,6 +74,8 @@ export default function CloudSyncStatus() {
             } else if (data?.type === 'cloud:order-deleted') {
               window.dispatchEvent(new Event('flo:order-deleted'));
               window.dispatchEvent(new Event('flo:order-synced'));
+            } else if (data?.type === 'cloud:shop-session-revoked') {
+              window.dispatchEvent(new CustomEvent('flo:session-revoked', { detail: data.payload }));
             } else if (data?.type === 'orders_updated') {
               window.dispatchEvent(new Event('flo:order-synced'));
             }

@@ -1,17 +1,20 @@
 'use client';
 
-import { useEffect } from 'react';
+import { useEffect, useRef } from 'react';
 import { useRouter, usePathname } from 'next/navigation';
 import { useAuthStore } from '@/store/auth';
+import api from '@/lib/api';
+import toast from 'react-hot-toast';
 
 export function getLandingPage(_role?: string, _businessType?: string): string {
   return '/pos';
 }
 
 export default function AuthGuard({ children }: { children: React.ReactNode }) {
-  const { user, currentTenant, loading, loadFromStorage } = useAuthStore();
+  const { user, currentTenant, loading, loadFromStorage, logout } = useAuthStore();
   const router = useRouter();
   const pathname = usePathname();
+  const forcingLogoutRef = useRef(false);
 
   useEffect(() => {
     loadFromStorage();
@@ -29,6 +32,77 @@ export default function AuthGuard({ children }: { children: React.ReactNode }) {
       }
     }
   }, [user, currentTenant, loading, router, pathname]);
+
+  // ── Live Force-Logout & Branch Suspension Guard ──
+  // Instant reaction via Electron IPC / WebSocket + 20s polling fallback + window focus check
+  useEffect(() => {
+    if (loading) return;
+    const hasToken = typeof window !== 'undefined' && !!localStorage.getItem('token');
+    if (!hasToken) return;
+
+    forcingLogoutRef.current = false;
+
+    const executeForceLogout = (reason: string) => {
+      if (forcingLogoutRef.current) return;
+      forcingLogoutRef.current = true;
+      logout();
+      if (reason === 'suspended') {
+        toast.error('Branch suspended by administrator. Please contact support.', { duration: 6000 });
+      } else {
+        toast.error('Session expired — please sign in again with your updated PIN/password.', { duration: 6000 });
+      }
+      router.replace(`/auth/login?reason=${encodeURIComponent(reason || 'revoked')}`);
+    };
+
+    const verifySession = async () => {
+      if (forcingLogoutRef.current) return;
+      if (typeof window === 'undefined' || !localStorage.getItem('token')) return;
+      try {
+        const { data } = await api.get('/auth/session-status');
+        if (data && data.valid === false) {
+          executeForceLogout(data.reason || 'revoked');
+        }
+      } catch {
+        // Ignore transient offline errors
+      }
+    };
+
+    // 1. Check immediately on mount
+    verifySession();
+
+    // 2. Listen for instant Realtime Electron IPC event from Main Process
+    const winAny = typeof window !== 'undefined' ? (window as any) : null;
+    if (winAny?.electronAPI?.onCloudSyncEvent) {
+      winAny.electronAPI.onCloudSyncEvent((evt: any) => {
+        if (evt?.event === 'shop-session-revoked') {
+          executeForceLogout(evt.reason || 'revoked');
+        }
+      });
+    }
+
+    // 3. Listen for DOM custom event dispatched by CloudSyncStatus WebSocket fallback
+    const onDomRevoked = (ev: Event) => {
+      const detail = (ev as CustomEvent)?.detail;
+      executeForceLogout(detail?.reason || 'revoked');
+    };
+    window.addEventListener('flo:session-revoked', onDomRevoked);
+
+    // 4. Periodic 20s poll + focus/visibility check
+    const interval = setInterval(verifySession, 20000);
+    const onFocus = () => verifySession();
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') verifySession();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onVisibility);
+
+    return () => {
+      clearInterval(interval);
+      window.removeEventListener('flo:session-revoked', onDomRevoked);
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [loading, logout, router]);
 
   if (loading) {
     return (
