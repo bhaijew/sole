@@ -13,6 +13,8 @@ export interface KotOptions {
   paperWidth?: 58 | 80;
   /** Kitchen station name to print on KOT */
   stationName?: string;
+  /** Kitchen Slip font size */
+  fontSize?: 'small' | 'medium' | 'large' | 'xlarge';
 }
 
 const CHARS: Record<58 | 80, number> = { 58: 32, 80: 48 };
@@ -25,8 +27,13 @@ export function buildKotBytes(
   order: Order,
   opts: KotOptions = {}
 ): Uint8Array {
-  const { paperWidth = 58, stationName } = opts;
+  const { paperWidth = 58, stationName, fontSize = 'large' } = opts;
   const cols = CHARS[paperWidth];
+  const itemW = fontSize === 'small' || fontSize === 'medium' ? 1 : 2;
+  const itemH = fontSize === 'small' ? 1 : 2;
+  const detailW = fontSize === 'xlarge' ? 2 : 1;
+  const detailH = fontSize === 'small' || fontSize === 'medium' ? 1 : 2;
+  const maxItemCols = itemW === 2 ? Math.floor(cols / 2) : cols;
 
   const enc = new ReceiptPrinterEncoder({ columns: cols });
 
@@ -34,7 +41,7 @@ export function buildKotBytes(
   enc.initialize();
 
   // KOT Banner
-  enc.align('center').bold(true).width(2).height(2).text('KITCHEN TICKET').width(1).height(1).newline();
+  enc.align('center').bold(true).width(itemW).height(2).text('KITCHEN TICKET').width(1).height(1).newline();
   if (stationName) {
     enc.align('center').bold(true).text(`STATION: ${stationName.toUpperCase()}`).newline();
   }
@@ -42,13 +49,13 @@ export function buildKotBytes(
 
   // Order details
   enc.align('left').bold(true);
-  enc.width(2).height(2).text(`ORDER #${order.order_number}`).width(1).height(1).newline();
+  enc.width(itemW).height(itemH).text(`ORDER #${order.order_number}`).width(1).height(1).newline();
 
   const orderType = order.type.replace('_', ' ').toUpperCase();
-  enc.height(2).text(`TYPE: ${orderType}`).height(1).newline();
+  enc.width(detailW).height(detailH).text(`TYPE: ${orderType}`).width(1).height(1).newline();
 
   if (order.table) {
-    enc.height(2).text(`TABLE: ${order.table.name}`).height(1).newline();
+    enc.width(detailW).height(detailH).text(`TABLE: ${order.table.name}`).width(1).height(1).newline();
   }
 
   const customerName = order.customer?.name || (order as any).customer_name;
@@ -129,29 +136,29 @@ export function buildKotBytes(
 
     hasItems = true;
 
-    // Item name with quantity (Double Width & Double Height Bold)
+    // Item name with quantity (scaled by kotFontSize)
     const qtyName = `${item.quantity}x ${item.product_name}`;
-    enc.bold(true).width(2).height(2).text(truncate(qtyName, maxDoubleCols)).width(1).height(1).newline();
+    enc.bold(true).width(itemW).height(itemH).text(truncate(qtyName, maxItemCols)).width(1).height(1).newline();
 
-    // Variant / Variation / Size (Double Height Bold)
+    // Variant / Variation / Size
     const vText = cleanVariant((item as any).variant_selection || (item as any).variant || (item as any).size || (item as any).selected_variation);
     if (vText) {
-      enc.bold(true).height(2).text(`  >> SIZE / VARIANT: ${vText.toUpperCase()}`).height(1).newline();
+      enc.bold(true).width(detailW).height(detailH).text(`  >> SIZE / VARIANT: ${vText.toUpperCase()}`).width(1).height(1).newline();
     }
 
     // Deal combo items included (e.g. 1x Small Pizza, 1x Zinger Burger, 1x 500ml Drink)
     const dealItems = extractDealItemsFromItem(item);
     if (dealItems.length > 0) {
-      enc.bold(true).height(2).text('  >> INCLUDES:').height(1).newline();
+      enc.bold(true).width(detailW).height(detailH).text('  >> INCLUDES:').width(1).height(1).newline();
       for (const dItem of dealItems) {
-        enc.bold(true).height(2).text(`     * ${dItem}`).height(1).newline();
+        enc.bold(true).width(detailW).height(detailH).text(`     * ${dItem}`).width(1).height(1).newline();
       }
     }
 
     // Addons
     if (item.addons && item.addons.length > 0) {
       for (const addon of item.addons) {
-        enc.bold(true).text(`  + ADDON: ${truncate(addon.name.toUpperCase(), cols - 4)}`).newline();
+        enc.bold(true).width(detailW).height(fontSize === 'xlarge' ? 2 : 1).text(`  + ADDON: ${truncate(addon.name.toUpperCase(), cols - 4)}`).width(1).height(1).newline();
       }
     }
 
@@ -163,7 +170,7 @@ export function buildKotBytes(
       cleanNotes.toLowerCase() !== 'undefined' &&
       cleanNotes.toUpperCase() !== vText?.toUpperCase()
     ) {
-      enc.bold(true).height(2).text(`  ⚠️ NOTE: ${truncate(cleanNotes.toUpperCase(), cols - 12)}`).height(1).newline();
+      enc.bold(true).width(detailW).height(detailH).text(`  NOTE: ${truncate(cleanNotes.toUpperCase(), cols - 10)}`).width(1).height(1).newline();
     }
 
     enc.rule({ style: 'single' });

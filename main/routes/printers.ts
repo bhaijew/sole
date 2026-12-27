@@ -23,10 +23,12 @@ router.get('/', (_req: Request, res: Response) => {
     const printers = db.prepare('SELECT * FROM printers ORDER BY is_default DESC, is_kitchen DESC, name').all();
     const kitchenSetting = db.prepare("SELECT value FROM settings WHERE key = 'kitchen_printer_id'").get() as any;
     const copiesSetting = db.prepare("SELECT value FROM settings WHERE key = 'receipt_copies'").get() as any;
+    const kotFontSetting = db.prepare("SELECT value FROM settings WHERE key = 'kot_font_size'").get() as any;
     res.json({ 
       printers,
       kitchen_printer_id: kitchenSetting?.value || null,
       receipt_copies: copiesSetting?.value || 'customer',
+      kot_font_size: kotFontSetting?.value || 'large',
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -346,6 +348,39 @@ router.post('/test-direct', async (req: Request, res: Response) => {
       res.json({ success: true, message: `Test receipt printed to ${printerName}` });
     } else {
       res.status(502).json({ error: `Print to ${printerName} failed. Check printer connection.` });
+    }
+  } catch (error: any) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+// POST /api/printers/test-kot — print a sample Kitchen Slip (KOT) using chosen font size
+router.post('/test-kot', async (req: Request, res: Response) => {
+  try {
+    const rawSize = String(req.body?.fontSize || '').toLowerCase().trim();
+    const validSize = (['small', 'medium', 'large', 'xlarge'].includes(rawSize) ? rawSize : undefined) as any;
+
+    const sampleOrder = {
+      id: 0,
+      order_number: `TEST-${(validSize || 'LARGE').toUpperCase()}`,
+      type: 'dine_in',
+      payment_method: 'cash',
+      table: { name: 'Table 2' },
+      customer_name: 'Test Kitchen Slip',
+      created_at: new Date().toISOString(),
+      order_note: `Font Size: ${(validSize || 'large').toUpperCase()}`,
+    };
+    const sampleItems = [
+      { quantity: 1, product_name: 'Chicken Tikka Pizza', variant_selection: 'Large', special_instructions: 'Extra Cheese' },
+      { quantity: 2, product_name: 'Zinger Burger', variant_selection: null, special_instructions: 'Less Spicy' },
+      { quantity: 1, product_name: 'Cold Drink', variant_selection: '1.5 Liter', special_instructions: null },
+    ];
+
+    const success = await printKOT(sampleOrder, sampleItems, 'Kitchen (Test)', validSize);
+    if (success) {
+      res.json({ success: true, message: `Test Kitchen Slip (${(validSize || 'saved').toUpperCase()}) printed!` });
+    } else {
+      res.status(502).json({ error: 'Test KOT print failed. Check Kitchen/Counter printer connection.' });
     }
   } catch (error: any) {
     res.status(500).json({ error: error.message });

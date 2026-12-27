@@ -361,11 +361,32 @@ export async function printReceipt(
 
 const kotRecentPrints = new Map<string, number>();
 
-export async function printKOT(order: any, items: any[], stationName: string): Promise<boolean> {
+export type KotFontSize = 'small' | 'medium' | 'large' | 'xlarge';
+
+export function getKotFontSize(): KotFontSize {
+  try {
+    const db = getDatabase();
+    const row = db.prepare("SELECT value FROM settings WHERE key = 'kot_font_size'").get() as any;
+    const val = String(row?.value || '').toLowerCase().trim();
+    if (val === 'small' || val === 'medium' || val === 'large' || val === 'xlarge') {
+      return val;
+    }
+  } catch {}
+  return 'large';
+}
+
+export async function printKOT(
+  order: any,
+  items: any[],
+  stationName: string,
+  fontSizeOverride?: KotFontSize
+): Promise<boolean> {
   try {
     const orderNum = String(order?.order_number || order?.id || '').trim();
     const now = Date.now();
-    const isManualReprint = stationName && stationName.toLowerCase().includes('reprint');
+    const isManualReprint =
+      stationName &&
+      (stationName.toLowerCase().includes('reprint') || stationName.toLowerCase().includes('test'));
 
     // Duplicate Prevention: If same order KOT was printed in the last 120 seconds, ignore duplicate
     if (orderNum && !isManualReprint) {
@@ -383,7 +404,8 @@ export async function printKOT(order: any, items: any[], stationName: string): P
       }
     }
 
-    console.log('[Printer] printKOT called, items count:', items?.length || 0);
+    const fontSize: KotFontSize = fontSizeOverride || getKotFontSize();
+    console.log('[Printer] printKOT called, items count:', items?.length || 0, 'fontSize:', fontSize);
     const printer = getKitchenPrinter() || getPrinterConfig();
     if (!printer) {
       console.log('[Printer] No kitchen or counter printer configured');
@@ -394,11 +416,28 @@ export async function printKOT(order: any, items: any[], stationName: string): P
     const paperWidth = printer.paper_width || '80mm';
     const cols = paperWidth === '58mm' ? 42 : 48;
     
-    const data = formatKOT(order, items, stationName, cols);
+    const data = formatKOT(order, items, stationName, cols, fontSize);
     console.log('[Printer] KOT data length:', data.length, 'bytes');
     return await dispatchPrint(printer, data);
   } catch (error: any) {
     console.error('[Printer] KOT print error:', error);
+    return false;
+  }
+}
+
+export async function printDailyClosingReport(report: any, business?: any): Promise<boolean> {
+  try {
+    const printer = getPrinterConfig();
+    if (!printer) {
+      console.log('[Printer] No counter printer configured for Daily Closing Report');
+      return false;
+    }
+    const paperWidth = printer.paper_width || '80mm';
+    const cols = paperWidth === '58mm' ? 42 : 48;
+    const data = formatDailyClosingSlip(report, business, cols);
+    return await dispatchPrint(printer, data);
+  } catch (error: any) {
+    console.error('[Printer] Daily Closing print error:', error);
     return false;
   }
 }
@@ -1134,10 +1173,55 @@ export function extractDealItems(item: any, db?: any): string[] {
   return [];
 }
 
-function formatKOT(order: any, items: any[], stationName: string, cols: number = 48): Buffer {
+function formatKOT(
+  order: any,
+  items: any[],
+  stationName: string,
+  cols: number = 48,
+  fontSize: KotFontSize = 'large'
+): Buffer {
   const lines: string[] = [];
   const bar = '='.repeat(cols);
   const dash = '-'.repeat(cols);
+
+  // Dynamic ESC/POS typography helpers controlled by kot_font_size setting
+  const wrapStyle = (text: string, level: 'banner' | 'orderNum' | 'meta' | 'item' | 'detail', center = false) => {
+    let open = '{BOLD}';
+    let close = '{/BOLD}';
+    if (fontSize === 'small') {
+      if (level === 'banner') {
+        open = '{DOUBLE_HEIGHT}{BOLD}';
+        close = '{/BOLD}{/DOUBLE_HEIGHT}';
+      } else {
+        open = '{BOLD}';
+        close = '{/BOLD}';
+      }
+    } else if (fontSize === 'medium') {
+      if (level === 'banner' || level === 'orderNum' || level === 'item') {
+        open = '{DOUBLE_HEIGHT}{BOLD}';
+        close = '{/BOLD}{/DOUBLE_HEIGHT}';
+      } else {
+        open = '{BOLD}';
+        close = '{/BOLD}';
+      }
+    } else if (fontSize === 'xlarge') {
+      open = '{DOUBLE_HEIGHT}{DOUBLE_WIDTH}{BOLD}';
+      close = '{/BOLD}{/DOUBLE_WIDTH}{/DOUBLE_HEIGHT}';
+    } else {
+      // 'large' (Default)
+      if (level === 'banner' || level === 'orderNum' || level === 'item') {
+        open = '{DOUBLE_HEIGHT}{DOUBLE_WIDTH}{BOLD}';
+        close = '{/BOLD}{/DOUBLE_WIDTH}{/DOUBLE_HEIGHT}';
+      } else {
+        open = '{DOUBLE_HEIGHT}{BOLD}';
+        close = '{/BOLD}{/DOUBLE_HEIGHT}';
+      }
+    }
+    return center ? `{CENTER}${open}${text}${close}{/CENTER}` : `${open}${text}${close}`;
+  };
+
+  const itemWrapCols = fontSize === 'small' || fontSize === 'medium' ? cols : Math.floor(cols / 2);
+  const detailWrapCols = fontSize === 'xlarge' ? Math.floor(cols / 2) : cols;
 
   const orderNum = order?.order_number || '1';
   const orderType = formatOrderType(order?.type || order?.order_type || order?.order_source);
@@ -1169,14 +1253,16 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
   const timeStr = dateObj.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', second: '2-digit', hour12: true });
 
   lines.push('{INIT}');
-  // 1. KOT Banner: Large Double-Height & Double-Width Bold
-  lines.push('{CENTER}{DOUBLE_HEIGHT}{DOUBLE_WIDTH}{BOLD}KITCHEN ORDER{/BOLD}{/DOUBLE_WIDTH}{/DOUBLE_HEIGHT}{/CENTER}');
+  // 1. KOT Banner
+  lines.push(wrapStyle('KITCHEN ORDER', 'banner', true));
   lines.push('{CENTER}{BOLD}STATION: ' + (stationName || 'Kitchen').toUpperCase() + '{/BOLD}{/CENTER}');
   lines.push(bar);
 
-  // 2. Large Order # & Type
-  lines.push('{DOUBLE_HEIGHT}{DOUBLE_WIDTH}{BOLD}ORDER #: ' + orderNum + '{/BOLD}{/DOUBLE_WIDTH}{/DOUBLE_HEIGHT}');
-  lines.push('{DOUBLE_HEIGHT}{BOLD}TYPE: ' + orderType.toUpperCase() + '{/BOLD}{/DOUBLE_HEIGHT}');
+  // 2. Order # & Type
+  for (const wl of wrapText('ORDER #: ' + orderNum, itemWrapCols)) {
+    lines.push(wrapStyle(wl, 'orderNum'));
+  }
+  lines.push(wrapStyle('TYPE: ' + orderType.toUpperCase(), 'meta'));
   const kotRawMethod = (order?.payment_method || 'cash').toString().toLowerCase();
   let kotPayLabel = 'CASH';
   if (kotRawMethod.includes('already')) {
@@ -1188,11 +1274,11 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
   } else if (kotRawMethod === 'paid' || kotRawMethod.includes('paid')) {
     kotPayLabel = 'PAID';
   }
-  lines.push('{DOUBLE_HEIGHT}{BOLD}PAYMENT: ' + kotPayLabel + '{/BOLD}{/DOUBLE_HEIGHT}');
+  lines.push(wrapStyle('PAYMENT: ' + kotPayLabel, 'meta'));
 
   if (order.table?.name || order.table) {
     const tName = typeof order.table === 'object' ? order.table.name : order.table;
-    lines.push('{DOUBLE_HEIGHT}{BOLD}TABLE: ' + tName + '{/BOLD}{/DOUBLE_HEIGHT}');
+    lines.push(wrapStyle('TABLE: ' + tName, 'meta'));
   }
   if (customerName) {
     lines.push('{BOLD}Customer: ' + customerName + '{/BOLD}');
@@ -1202,7 +1288,9 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
   }
   const deliveryAddr = order?.delivery_address || order?.address;
   if (deliveryAddr && String(deliveryAddr).trim().toLowerCase() !== 'null') {
-    lines.push('{DOUBLE_HEIGHT}{BOLD}Delivery: ' + String(deliveryAddr).trim() + '{/BOLD}{/DOUBLE_HEIGHT}');
+    for (const wl of wrapText('Delivery: ' + String(deliveryAddr).trim(), detailWrapCols)) {
+      lines.push(wrapStyle(wl, 'detail'));
+    }
   }
   lines.push('{BOLD}Time: ' + timeStr + '{/BOLD}');
   lines.push(bar);
@@ -1224,17 +1312,15 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
   if (orderCrust || orderKitchenNote) {
     const boxBorder = '+' + '-'.repeat(cols - 2) + '+';
     lines.push('{BOLD}' + boxBorder + '{/BOLD}');
-    lines.push('{CENTER}{DOUBLE_HEIGHT}{BOLD}| *** KITCHEN INSTRUCTIONS *** |{/BOLD}{/DOUBLE_HEIGHT}{/CENTER}');
+    lines.push(wrapStyle('*** KITCHEN INSTRUCTIONS ***', 'meta', true));
     if (orderCrust) {
-      const cLine = `| CRUST: ${orderCrust.toUpperCase()}`;
-      lines.push('{DOUBLE_HEIGHT}{BOLD}' + cLine.padEnd(cols - 1) + '|{/BOLD}{/DOUBLE_HEIGHT}');
+      for (const wl of wrapText(`CRUST: ${orderCrust.toUpperCase()}`, detailWrapCols)) {
+        lines.push(wrapStyle(wl, 'detail'));
+      }
     }
     if (orderKitchenNote) {
-      const nLine = `| NOTE: ${orderKitchenNote.toUpperCase()}`;
-      const wrapped = wrapText(nLine, cols - 4);
-      for (const w of wrapped) {
-        const padded = (w.startsWith('|') ? w : '| ' + w).padEnd(cols - 1) + '|';
-        lines.push('{DOUBLE_HEIGHT}{BOLD}' + padded + '{/BOLD}{/DOUBLE_HEIGHT}');
+      for (const wl of wrapText(`NOTE: ${orderKitchenNote.toUpperCase()}`, detailWrapCols)) {
+        lines.push(wrapStyle(wl, 'detail'));
       }
     }
     lines.push('{BOLD}' + boxBorder + '{/BOLD}');
@@ -1243,30 +1329,33 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
 
   lines.push('');
 
-  // 3. Items (Large Double-Height + Double-Width & Bold for quick kitchen reading)
-  const maxCharsDouble = Math.floor(cols / 2); // 24 cols for 80mm, 16 for 58mm
+  // 3. Items (Scaled dynamically by kot_font_size: small / medium / large / xlarge)
   for (const item of (items || [])) {
     const qty = item.quantity || item.qty || 1;
     const name = item.product_name || item.name || 'Item';
     const itemTitle = `${qty}x  ${name}`;
 
-    const wrapped = wrapText(itemTitle, maxCharsDouble);
+    const wrapped = wrapText(itemTitle, itemWrapCols);
     for (const wl of wrapped) {
-      lines.push('{DOUBLE_HEIGHT}{DOUBLE_WIDTH}{BOLD}' + wl + '{/BOLD}{/DOUBLE_WIDTH}{/DOUBLE_HEIGHT}');
+      lines.push(wrapStyle(wl, 'item'));
     }
     
     // Variant / Variation (strictly filtered to eliminate variant = null)
     const vText = cleanVariant(item.variant_selection || item.variant || item.selected_variation || item.selectedVariation);
     if (vText && vText.toLowerCase() !== 'null' && vText.toLowerCase() !== 'undefined' && !/^(vraint|variant)\s*[:=]\s*null$/i.test(vText)) {
-      lines.push('{DOUBLE_HEIGHT}{BOLD}  >> VARIANT: ' + vText.toUpperCase() + '{/BOLD}{/DOUBLE_HEIGHT}');
+      for (const wl of wrapText('  >> VARIANT: ' + vText.toUpperCase(), detailWrapCols)) {
+        lines.push(wrapStyle(wl, 'detail'));
+      }
     }
 
-    // Deal items for Kitchen preparation (Exact same format as customer receipt: >> INCLUDES: * item)
+    // Deal items for Kitchen preparation
     const kotDealItems = extractDealItems(item);
     if (kotDealItems.length > 0) {
-      lines.push('{DOUBLE_HEIGHT}{BOLD}  >> INCLUDES:{/BOLD}{/DOUBLE_HEIGHT}');
+      lines.push(wrapStyle('  >> INCLUDES:', 'detail'));
       for (const dItem of kotDealItems) {
-        lines.push('{DOUBLE_HEIGHT}{BOLD}     * ' + dItem + '{/BOLD}{/DOUBLE_HEIGHT}');
+        for (const wl of wrapText('   * ' + dItem, detailWrapCols)) {
+          lines.push(wrapStyle(wl, 'detail'));
+        }
       }
     }
 
@@ -1274,10 +1363,12 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
     const addons = parseAddons(item.addons);
     for (const addon of addons) {
       const addonQty = addon.quantity && addon.quantity > 1 ? ` x${addon.quantity}` : '';
-      lines.push('{BOLD}  + ADDON: ' + addon.name.toUpperCase() + addonQty + '{/BOLD}');
+      for (const wl of wrapText('  + ADDON: ' + addon.name.toUpperCase() + addonQty, detailWrapCols)) {
+        lines.push(wrapStyle(wl, fontSize === 'xlarge' ? 'detail' : 'meta'));
+      }
     }
 
-    // Special instructions (Alert in Double Height Bold - eliminate any "vraint = null" or null)
+    // Special instructions
     const cleanNotes = cleanNotesText(item.special_instructions);
     if (
       cleanNotes &&
@@ -1285,9 +1376,12 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
       cleanNotes.toLowerCase() !== 'undefined' &&
       cleanNotes.toUpperCase() !== vText?.toUpperCase()
     ) {
-      lines.push('{DOUBLE_HEIGHT}{BOLD}  ⚠️ NOTE: ' + cleanNotes.toUpperCase() + '{/BOLD}{/DOUBLE_HEIGHT}');
+      for (const wl of wrapText('  NOTE: ' + cleanNotes.toUpperCase(), detailWrapCols)) {
+        lines.push(wrapStyle(wl, 'detail'));
+      }
     }
 
+    if (fontSize === 'xlarge') lines.push('');
     lines.push(dash);
   }
 
@@ -1295,6 +1389,86 @@ function formatKOT(order: any, items: any[], stationName: string, cols: number =
   lines.push(bar);
   lines.push('{CUT}');
 
+  return buildEscPos(lines);
+}
+
+function formatDailyClosingSlip(report: any, business?: any, cols: number = 48): Buffer {
+  const lines: string[] = [];
+  const bar = '='.repeat(cols);
+  const dash = '-'.repeat(cols);
+
+  let shopName = (business?.name || report?.businessName || '').trim();
+  if (!shopName) {
+    try {
+      const db = getDatabase();
+      const row = db.prepare("SELECT value FROM settings WHERE key IN ('business_name', 'cloud_shop_name', 'shop_name') AND value != '' LIMIT 1").get() as any;
+      if (row?.value) shopName = row.value.trim();
+    } catch {}
+  }
+  shopName = (shopName || 'SOLE WHAT POS').toUpperCase();
+
+  const isFinalClosing = Boolean(report?.isFinalClosing || report?.id);
+  const title = isFinalClosing ? 'DAILY CLOSING REPORT' : 'LIVE SHIFT SUMMARY';
+  const rowLine = (label: string, val: string) => {
+    const gap = Math.max(1, cols - label.length - val.length);
+    return '{BOLD}' + label + ' '.repeat(gap) + val + '{/BOLD}';
+  };
+
+  lines.push('{INIT}');
+  lines.push('{CENTER}{DOUBLE_HEIGHT}{DOUBLE_WIDTH}{BOLD}' + truncate(shopName, Math.floor(cols / 2)) + '{/BOLD}{/DOUBLE_WIDTH}{/DOUBLE_HEIGHT}{/CENTER}');
+  lines.push('{CENTER}{DOUBLE_HEIGHT}{BOLD}' + title + '{/BOLD}{/DOUBLE_HEIGHT}{/CENTER}');
+  lines.push(bar);
+
+  lines.push('{BOLD}Date: ' + (report?.businessDate || new Date().toLocaleDateString()) + '{/BOLD}');
+  if (report?.shiftStart) {
+    lines.push('{BOLD}From: ' + new Date(report.shiftStart).toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true }) + '{/BOLD}');
+  }
+  lines.push('{BOLD}Printed: ' + new Date().toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true }) + '{/BOLD}');
+  if (report?.closedBy) {
+    lines.push('{BOLD}Cashier: ' + report.closedBy + '{/BOLD}');
+  }
+  lines.push(bar);
+
+  lines.push('{CENTER}{BOLD}PAYMENT BREAKDOWN{/BOLD}{/CENTER}');
+  lines.push(dash);
+  lines.push(rowLine(`CASH (${report?.cashOrders || 0} ord)`, `Rs ${formatPriceNumber(report?.cashTotal || 0)}`));
+  if ((report?.codTotal || 0) > 0 || (report?.codOrders || 0) > 0) {
+    lines.push(rowLine(`COD / UNPAID (${report?.codOrders || 0} ord)`, `Rs ${formatPriceNumber(report?.codTotal || 0)}`));
+  }
+  lines.push(rowLine(`ONLINE (${report?.onlineOrders || 0} ord)`, `Rs ${formatPriceNumber(report?.onlineTotal || 0)}`));
+  if ((report?.alreadyPaidTotal || 0) > 0 || (report?.alreadyPaidOrders || 0) > 0) {
+    lines.push(rowLine(`ALREADY PAID (${report?.alreadyPaidOrders || 0} ord)`, `Rs ${formatPriceNumber(report?.alreadyPaidTotal || 0)}`));
+  }
+  lines.push(dash);
+  lines.push(rowLine('TOTAL CASH IN HAND', `Rs ${formatPriceNumber(report?.totalCashHand ?? ((report?.cashTotal || 0) + (report?.codTotal || 0)))}`));
+  lines.push(rowLine('TOTAL ONLINE / DIGITAL', `Rs ${formatPriceNumber(report?.totalDigital ?? ((report?.onlineTotal || 0) + (report?.alreadyPaidTotal || 0)))}`));
+  lines.push(bar);
+
+  lines.push('{CENTER}{BOLD}ORDER TYPES{/BOLD}{/CENTER}');
+  lines.push(dash);
+  lines.push(rowLine(`Dine-In (${report?.dineInOrders || 0})`, `Rs ${formatPriceNumber(report?.dineInTotal || 0)}`));
+  lines.push(rowLine(`Takeaway (${report?.takeawayOrders || 0})`, `Rs ${formatPriceNumber(report?.takeawayTotal || 0)}`));
+  lines.push(rowLine(`Delivery (${report?.deliveryOrders || 0})`, `Rs ${formatPriceNumber(report?.deliveryTotal || 0)}`));
+  if ((report?.deliveryFees || 0) > 0) {
+    lines.push(rowLine('Delivery Fees Collected', `Rs ${formatPriceNumber(report.deliveryFees)}`));
+  }
+  lines.push(rowLine('Active Orders', String(report?.totalOrders || 0)));
+  if ((report?.cancelledOrders || 0) > 0) {
+    lines.push(rowLine(`Cancelled (${report.cancelledOrders})`, `Rs ${formatPriceNumber(report?.cancelledTotal || 0)}`));
+  }
+  lines.push(bar);
+
+  lines.push('{CENTER}{DOUBLE_HEIGHT}{DOUBLE_WIDTH}{BOLD}TOTAL: Rs ' + formatPriceNumber(report?.netTotal || 0) + '{/BOLD}{/DOUBLE_WIDTH}{/DOUBLE_HEIGHT}{/CENTER}');
+  lines.push(bar);
+
+  if (report?.notes) {
+    lines.push('{BOLD}Note: ' + truncate(String(report.notes), cols - 6) + '{/BOLD}');
+    lines.push(dash);
+  }
+
+  lines.push('');
+  lines.push('{CENTER}{BOLD}--- END OF CLOSING REPORT ---{/BOLD}{/CENTER}');
+  lines.push('{CUT}');
   return buildEscPos(lines);
 }
 

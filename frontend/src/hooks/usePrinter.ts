@@ -231,7 +231,8 @@ export const usePrinterStore = create<PrinterState>()(
               return;
             }
             const { paperWidth } = get();
-            const bytes = buildKotBytes(order, { ...opts, paperWidth });
+            const { kotFontSize } = usePosSettingsStore.getState();
+            const bytes = buildKotBytes(order, { ...opts, paperWidth, fontSize: opts?.fontSize || kotFontSize || 'large' });
             set({ lastPrintedBytes: bytes });
             await printerService.print(bytes);
           } else {

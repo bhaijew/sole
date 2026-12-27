@@ -4,6 +4,7 @@ import { persist } from 'zustand/middleware';
 export type PaperSize = 'thermal58' | 'thermal80' | 'a4' | 'a5';
 export type PrinterPrintMode = 'escpos' | 'browser';
 export type BillTemplate = 'classic' | 'compact' | 'detailed';
+export type KotFontSize = 'small' | 'medium' | 'large' | 'xlarge';
 
 interface PosSettingsState {
   showProductImages: boolean;
@@ -15,6 +16,7 @@ interface PosSettingsState {
   printerPrintMode: PrinterPrintMode;
   autoPrintKot: boolean;
   autoPrintBill: boolean;
+  kotFontSize: KotFontSize;
   whatsappShareEnabled: boolean;
   // Web print settings
   defaultPrintMode: 'thermal' | 'web';
@@ -43,6 +45,7 @@ interface PosSettingsState {
   setPrinterPrintMode: (mode: PrinterPrintMode) => void;
   setAutoPrintKot: (enabled: boolean) => void;
   setAutoPrintBill: (enabled: boolean) => void;
+  setKotFontSize: (size: KotFontSize) => void;
   setWhatsappShareEnabled: (enabled: boolean) => void;
   setDefaultPrintMode: (mode: 'thermal' | 'web') => void;
   setWebPrintSize: (size: PaperSize) => void;
@@ -73,6 +76,7 @@ export const usePosSettingsStore = create<PosSettingsState>()(
       printerPrintMode: 'escpos',
       autoPrintKot: true,
       autoPrintBill: true,
+      kotFontSize: 'large',
       whatsappShareEnabled: true,
       // Web print defaults
       defaultPrintMode: 'thermal',
@@ -100,6 +104,7 @@ export const usePosSettingsStore = create<PosSettingsState>()(
       setPrinterPrintMode: (mode) => set({ printerPrintMode: mode }),
       setAutoPrintKot: (enabled) => set({ autoPrintKot: enabled }),
       setAutoPrintBill: (enabled) => set({ autoPrintBill: enabled }),
+      setKotFontSize: (size) => set({ kotFontSize: size }),
       setWhatsappShareEnabled: (enabled) => set({ whatsappShareEnabled: enabled }),
       setDefaultPrintMode: (mode) => set({ defaultPrintMode: mode }),
       setWebPrintSize: (size) => set({ webPrintSize: size }),

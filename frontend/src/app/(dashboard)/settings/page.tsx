@@ -2,7 +2,7 @@
 
 import { useState, useEffect } from 'react';
 import { useAuthStore } from '@/store/auth';
-import { usePosSettingsStore, type PaperSize, type BillTemplate } from '@/store/pos-settings';
+import { usePosSettingsStore, type PaperSize, type BillTemplate, type KotFontSize } from '@/store/pos-settings';
 import { usePrinterStore } from '@/hooks/usePrinter';
 import { useSystemModeStore } from '@/store/system-mode';
 import { Settings, Building2, Globe, CreditCard, Monitor, Users, Gift, Printer, Share2, FileText, Lock, Smartphone, RefreshCw, Copy, Check, Cloud, ShieldCheck, CheckCircle2, Plus, Trash2, X, Wifi, Download, Sparkles } from 'lucide-react';
@@ -315,6 +315,7 @@ export default function SettingsPage() {
     printerEnabled: boolean; printerPaperSize: PaperSize;
     printMethod: 'escpos' | 'browser';
     autoPrintKot: boolean; autoPrintBill: boolean;
+    kotFontSize: KotFontSize;
     whatsappShareEnabled: boolean;
     receiptCopies: 'customer' | 'both' | 'business';
     kitchenPrinterId: string;
@@ -325,21 +326,45 @@ export default function SettingsPage() {
     printMethod: printMethod as 'escpos' | 'browser',
     autoPrintKot: posSettings.autoPrintKot ?? true,
     autoPrintBill: posSettings.autoPrintBill ?? true,
+    kotFontSize: posSettings.kotFontSize || 'large',
     whatsappShareEnabled: posSettings.whatsappShareEnabled,
     receiptCopies: 'customer',
     kitchenPrinterId: '',
   });
   const [printingForm, setPrintingForm] = useState<PrintingForm>(initPrinting);
   const [savedPrinting, setSavedPrinting] = useState<PrintingForm>(initPrinting);
+  const [testingKotFont, setTestingKotFont] = useState(false);
+
+  const handleTestKotFontPrint = async (sizeToTest?: KotFontSize) => {
+    const chosen = sizeToTest || printingForm.kotFontSize;
+    setTestingKotFont(true);
+    try {
+      await api.put('/settings/kot_font_size', { value: chosen });
+      posSettings.setKotFontSize(chosen);
+      const res = await api.post('/printers/test-kot', { fontSize: chosen });
+      if (res.data?.success) {
+        toast.success(`Test Kitchen Slip (${chosen.toUpperCase()}) printed!`);
+      } else {
+        toast.error(res.data?.error || 'Test KOT print failed');
+      }
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || 'Test KOT print failed — check printer');
+    } finally {
+      setTestingKotFont(false);
+    }
+  };
+
   const savePrinting = async () => {
     posSettings.setPrinterEnabled(printingForm.printerEnabled);
     posSettings.setPrinterPaperSize(printingForm.printerPaperSize);
     setPrintMethod(printingForm.printMethod);
     posSettings.setAutoPrintKot(printingForm.autoPrintKot);
     posSettings.setAutoPrintBill(printingForm.autoPrintBill);
+    posSettings.setKotFontSize(printingForm.kotFontSize);
     posSettings.setWhatsappShareEnabled(printingForm.whatsappShareEnabled);
     try {
       await api.put('/settings/receipt_copies', { value: printingForm.receiptCopies });
+      await api.put('/settings/kot_font_size', { value: printingForm.kotFontSize });
       if (printingForm.kitchenPrinterId) {
         await api.post(`/printers/${printingForm.kitchenPrinterId}/set-kitchen`);
       }
@@ -470,6 +495,12 @@ export default function SettingsPage() {
       if (res.data?.kitchen_printer_id) {
         setPrintingForm((p) => ({ ...p, kitchenPrinterId: res.data.kitchen_printer_id }));
         setSavedPrinting((p) => ({ ...p, kitchenPrinterId: res.data.kitchen_printer_id }));
+      }
+      if (res.data?.kot_font_size) {
+        const fs = res.data.kot_font_size as KotFontSize;
+        posSettings.setKotFontSize(fs);
+        setPrintingForm((p) => ({ ...p, kotFontSize: fs }));
+        setSavedPrinting((p) => ({ ...p, kotFontSize: fs }));
       }
     } catch {}
   };
@@ -1548,6 +1579,58 @@ export default function SettingsPage() {
                 </div>
 
                 <div>
+                  <div className="flex items-center justify-between gap-2 mb-2">
+                    <p className="font-medium text-gray-900">🍳 Kitchen Slip (KOT) Font Size</p>
+                    <button
+                      type="button"
+                      onClick={() => handleTestKotFontPrint(printingForm.kotFontSize)}
+                      disabled={testingKotFont}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-bold bg-amber-100 hover:bg-amber-200 text-amber-900 border border-amber-300 rounded-lg transition-colors disabled:opacity-50"
+                    >
+                      <Printer size={12} />
+                      {testingKotFont ? 'Printing KOT...' : 'Test Print KOT'}
+                    </button>
+                  </div>
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                    {(
+                      [
+                        { id: 'small', label: 'Small', desc: 'Compact (1x)' },
+                        { id: 'medium', label: 'Medium', desc: 'Tall Bold' },
+                        { id: 'large', label: 'Large', desc: 'Bold Kitchen' },
+                        { id: 'xlarge', label: 'Extra Large', desc: 'Max Jumbo' },
+                      ] as { id: KotFontSize; label: string; desc: string }[]
+                    ).map((opt) => {
+                      const active = printingForm.kotFontSize === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={async () => {
+                            setPrintingForm((p) => ({ ...p, kotFontSize: opt.id }));
+                            posSettings.setKotFontSize(opt.id);
+                            try {
+                              await api.put('/settings/kot_font_size', { value: opt.id });
+                              toast.success(`Kitchen slip font set to ${opt.label}`);
+                            } catch {}
+                          }}
+                          className={`p-2 rounded-lg border text-left transition-all cursor-pointer ${
+                            active
+                              ? 'border-brand bg-brand/10 text-gray-900 ring-1 ring-brand'
+                              : 'border-gray-200 bg-white text-gray-700 hover:border-gray-300'
+                          }`}
+                        >
+                          <div className="text-xs font-extrabold">{opt.label}</div>
+                          <div className="text-[10px] text-gray-500">{opt.desc}</div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  <p className="text-xs text-gray-500 mt-1.5">
+                    Directly controls ESC/POS thermal printer font scale on Kitchen Order Tickets (KOT). Click &quot;Test Print KOT&quot; to check on paper.
+                  </p>
+                </div>
+
+                <div>
                   <p className="font-medium text-gray-900 mb-2">Print Method</p>
                   <select
                     value={printingForm.printMethod}
@@ -1632,11 +1715,30 @@ Complaint: ${billForm.complaintNumber || '03121234567'}
                   <div className="flex items-center justify-between mb-3">
                     <div className="flex items-center gap-2">
                       <span className="text-base font-bold text-gray-900">🍳 Kitchen Ticket (KOT)</span>
-                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-amber-500 text-white">Kitchen</span>
+                      <span className="text-[10px] uppercase font-bold tracking-wider px-2 py-0.5 rounded-full bg-amber-500 text-white">
+                        Font: {printingForm.kotFontSize.toUpperCase()}
+                      </span>
                     </div>
-                    <span className="text-xs text-gray-500 font-medium">KOT Ticket</span>
+                    <button
+                      type="button"
+                      onClick={() => handleTestKotFontPrint(printingForm.kotFontSize)}
+                      disabled={testingKotFont}
+                      className="text-xs font-bold text-amber-800 bg-amber-100 hover:bg-amber-200 border border-amber-300 px-2.5 py-1 rounded-lg transition-colors"
+                    >
+                      {testingKotFont ? 'Printing...' : '🖨️ Test KOT'}
+                    </button>
                   </div>
-                  <pre className="font-mono text-[10px] sm:text-[11px] leading-tight text-gray-800 bg-white p-4 rounded-lg border border-gray-200 shadow-xs overflow-x-auto whitespace-pre font-medium">
+                  <pre
+                    className={`font-mono leading-tight text-gray-800 bg-white p-4 rounded-lg border border-gray-200 shadow-xs overflow-x-auto whitespace-pre ${
+                      printingForm.kotFontSize === 'small'
+                        ? 'text-[9px] font-medium'
+                        : printingForm.kotFontSize === 'medium'
+                        ? 'text-[11px] font-semibold'
+                        : printingForm.kotFontSize === 'xlarge'
+                        ? 'text-[14px] font-black'
+                        : 'text-[12px] font-bold'
+                    }`}
+                  >
 {KOT_PREVIEW}
                   </pre>
                   <p className="text-xs text-gray-500 mt-3">

@@ -1,7 +1,230 @@
 import { Router, Request, Response } from 'express';
 import { getDatabase, now } from '../db';
+import { printDailyClosingReport } from '../printers/thermal';
 
 const router = Router();
+
+function ensureDailyClosingsTable(db: any) {
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS daily_closings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      shop_id INTEGER,
+      business_date TEXT NOT NULL,
+      shift_start TEXT,
+      shift_end TEXT,
+      closed_by TEXT,
+      total_orders INTEGER DEFAULT 0,
+      cancelled_orders INTEGER DEFAULT 0,
+      cancelled_total REAL DEFAULT 0,
+      cash_orders INTEGER DEFAULT 0,
+      cash_total REAL DEFAULT 0,
+      cod_orders INTEGER DEFAULT 0,
+      cod_total REAL DEFAULT 0,
+      online_orders INTEGER DEFAULT 0,
+      online_total REAL DEFAULT 0,
+      already_paid_orders INTEGER DEFAULT 0,
+      already_paid_total REAL DEFAULT 0,
+      dine_in_orders INTEGER DEFAULT 0,
+      dine_in_total REAL DEFAULT 0,
+      takeaway_orders INTEGER DEFAULT 0,
+      takeaway_total REAL DEFAULT 0,
+      delivery_orders INTEGER DEFAULT 0,
+      delivery_total REAL DEFAULT 0,
+      delivery_fees REAL DEFAULT 0,
+      discounts REAL DEFAULT 0,
+      net_total REAL DEFAULT 0,
+      notes TEXT,
+      created_at TEXT DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+}
+
+function classifyPayment(methodRaw?: string | null): 'cash' | 'cod' | 'online' | 'already_paid' {
+  const m = String(methodRaw || 'cash').toLowerCase().trim();
+  if (m.includes('already') || m === 'paid' || m.includes('advance')) return 'already_paid';
+  if (m.includes('online') || m.includes('bank') || m.includes('card') || m.includes('easypaisa') || m.includes('jazzcash') || m.includes('raast') || m.includes('upi') || m.includes('transfer') || m.includes('digital')) return 'online';
+  if (m.includes('unpaid') || m.includes('cod')) return 'cod';
+  return 'cash';
+}
+
+function buildOfflineClosingSummary(db: any, opts: { shopId: number | null; mode: 'shift' | 'today' | 'date'; date?: string }) {
+  ensureDailyClosingsTable(db);
+  const { shopId, mode, date } = opts;
+
+  let whereClause = 'WHERE 1=1';
+  const params: any[] = [];
+  if (shopId) {
+    whereClause += ' AND (shop_id = ? OR shop_id IS NULL OR shop_id = 0)';
+    params.push(shopId);
+  }
+
+  let shiftStart: string | null = null;
+  let businessDate = new Date().toISOString().slice(0, 10);
+
+  if (mode === 'date' && date) {
+    businessDate = date;
+    whereClause += " AND (date(created_at, 'localtime') = date(?) OR date(created_at) = date(?))";
+    params.push(date, date);
+  } else if (mode === 'today') {
+    const shiftRange = getOperationalDateRange();
+    businessDate = shiftRange.businessDate;
+    shiftStart = shiftRange.startDate;
+    whereClause += " AND (created_at >= ? OR date(created_at, 'localtime') = date('now', 'localtime'))";
+    params.push(shiftRange.startDate);
+  } else {
+    // mode === 'shift' (Current Open Shift since last_closing_at or today 6 AM)
+    const lastClosingRow = db.prepare("SELECT value FROM settings WHERE key = 'last_closing_at' LIMIT 1").get() as any;
+    if (lastClosingRow?.value) {
+      shiftStart = lastClosingRow.value;
+      whereClause += ' AND created_at > ?';
+      params.push(lastClosingRow.value);
+    } else {
+      const shiftRange = getOperationalDateRange();
+      businessDate = shiftRange.businessDate;
+      shiftStart = shiftRange.startDate;
+      whereClause += " AND (created_at >= ? OR date(created_at, 'localtime') = date('now', 'localtime'))";
+      params.push(shiftRange.startDate);
+    }
+  }
+
+  const rawOrders = db.prepare(`SELECT * FROM orders ${whereClause} ORDER BY created_at DESC`).all(...params) as any[];
+
+  let totalOrders = 0;
+  let cancelledOrders = 0;
+  let cancelledTotal = 0;
+  let cashOrders = 0;
+  let cashTotal = 0;
+  let codOrders = 0;
+  let codTotal = 0;
+  let onlineOrders = 0;
+  let onlineTotal = 0;
+  let alreadyPaidOrders = 0;
+  let alreadyPaidTotal = 0;
+  let dineInOrders = 0;
+  let dineInTotal = 0;
+  let takeawayOrders = 0;
+  let takeawayTotal = 0;
+  let deliveryOrders = 0;
+  let deliveryTotal = 0;
+  let deliveryFees = 0;
+  let discounts = 0;
+  let netTotal = 0;
+
+  const activeOrderIds: number[] = [];
+
+  for (const o of rawOrders) {
+    const amt = Number(o.total) || 0;
+    const status = String(o.status || '').toLowerCase();
+    if (status === 'cancelled') {
+      cancelledOrders++;
+      cancelledTotal += amt;
+      continue;
+    }
+
+    totalOrders++;
+    netTotal += amt;
+    activeOrderIds.push(o.id);
+    deliveryFees += Number(o.delivery_fee || o.delivery_charge || 0);
+    discounts += Number(o.discount_amount || 0);
+
+    const payKind = classifyPayment(o.payment_method);
+    if (payKind === 'online') {
+      onlineOrders++;
+      onlineTotal += amt;
+    } else if (payKind === 'already_paid') {
+      alreadyPaidOrders++;
+      alreadyPaidTotal += amt;
+    } else if (payKind === 'cod') {
+      codOrders++;
+      codTotal += amt;
+    } else {
+      cashOrders++;
+      cashTotal += amt;
+    }
+
+    const oType = String(o.type || 'takeaway').toLowerCase();
+    if (oType === 'dine_in') {
+      dineInOrders++;
+      dineInTotal += amt;
+    } else if (oType === 'delivery') {
+      deliveryOrders++;
+      deliveryTotal += amt;
+    } else {
+      takeawayOrders++;
+      takeawayTotal += amt;
+    }
+  }
+
+  // Top selling items for this shift/period (offline SQLite)
+  let topItems: any[] = [];
+  if (activeOrderIds.length > 0) {
+    const placeholders = activeOrderIds.map(() => '?').join(',');
+    topItems = db.prepare(`
+      SELECT product_name, SUM(quantity) as qty, SUM(total) as revenue
+      FROM order_items
+      WHERE order_id IN (${placeholders})
+      GROUP BY lower(product_name)
+      ORDER BY qty DESC, revenue DESC
+      LIMIT 15
+    `).all(...activeOrderIds);
+  }
+
+  const businessNameRow = db.prepare(
+    "SELECT value FROM settings WHERE key IN ('business_name', 'cloud_shop_name', 'shop_name') AND value != '' LIMIT 1"
+  ).get() as any;
+
+  const lastClosingRow = db.prepare("SELECT value FROM settings WHERE key = 'last_closing_at' LIMIT 1").get() as any;
+
+  const historyQuery = shopId
+    ? 'SELECT * FROM daily_closings WHERE shop_id = ? OR shop_id IS NULL ORDER BY id DESC LIMIT 30'
+    : 'SELECT * FROM daily_closings ORDER BY id DESC LIMIT 30';
+  const closings = shopId ? db.prepare(historyQuery).all(shopId) : db.prepare(historyQuery).all();
+
+  return {
+    businessName: businessNameRow?.value || 'Sole What POS',
+    businessDate,
+    mode,
+    shiftStart,
+    lastClosingAt: lastClosingRow?.value || null,
+    totalOrders,
+    cancelledOrders,
+    cancelledTotal,
+    cashOrders,
+    cashTotal,
+    codOrders,
+    codTotal,
+    totalCashHand: cashTotal + codTotal,
+    onlineOrders,
+    onlineTotal,
+    alreadyPaidOrders,
+    alreadyPaidTotal,
+    totalDigital: onlineTotal + alreadyPaidTotal,
+    dineInOrders,
+    dineInTotal,
+    takeawayOrders,
+    takeawayTotal,
+    deliveryOrders,
+    deliveryTotal,
+    deliveryFees,
+    discounts,
+    netTotal,
+    topItems,
+    orders: rawOrders.slice(0, 150).map((o) => ({
+      id: o.id,
+      order_number: o.order_number,
+      type: o.type,
+      payment_method: o.payment_method || 'cash',
+      payment_group: classifyPayment(o.payment_method),
+      status: o.status,
+      total: Number(o.total) || 0,
+      delivery_fee: Number(o.delivery_fee || o.delivery_charge || 0),
+      customer_name: o.customer_name || '',
+      customer_phone: o.customer_phone || '',
+      created_at: o.created_at,
+    })),
+    closings,
+  };
+}
 
 function getActiveShopId(db: any, reqQueryShopId?: any): number | null {
   const shop = reqQueryShopId || (db.prepare("SELECT value FROM settings WHERE key = 'cloud_shop_id'").get() as any)?.value;
@@ -340,6 +563,169 @@ router.get('/tables', (req: Request, res: Response) => {
     });
   } catch (error: any) {
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ── OFFLINE DAILY CLOSING & CASH/ONLINE REPORTS ─────────────────────────────
+
+router.get('/daily-closing', (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    const shopId = getActiveShopId(db, req.query.shop_id);
+    const rawMode = String(req.query.mode || 'shift').toLowerCase();
+    const mode: 'shift' | 'today' | 'date' =
+      rawMode === 'today' ? 'today' : rawMode === 'date' ? 'date' : 'shift';
+    const date = req.query.date ? String(req.query.date) : undefined;
+
+    const report = buildOfflineClosingSummary(db, { shopId, mode, date });
+    res.json({ success: true, report });
+  } catch (error: any) {
+    console.error('[Reports] daily-closing error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+router.post('/daily-closing/close', async (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureDailyClosingsTable(db);
+    const shopId = getActiveShopId(db, req.body?.shop_id);
+    const closedBy = String(req.body?.closedBy || 'Cashier').trim();
+    const notes = String(req.body?.notes || '').trim();
+    const shouldPrint = req.body?.printSlip !== false;
+
+    const summary = buildOfflineClosingSummary(db, { shopId, mode: 'shift' });
+    const closedAt = now();
+
+    const insertRes = db.prepare(`
+      INSERT INTO daily_closings (
+        shop_id, business_date, shift_start, shift_end, closed_by,
+        total_orders, cancelled_orders, cancelled_total,
+        cash_orders, cash_total, cod_orders, cod_total,
+        online_orders, online_total, already_paid_orders, already_paid_total,
+        dine_in_orders, dine_in_total, takeaway_orders, takeaway_total,
+        delivery_orders, delivery_total, delivery_fees, discounts, net_total,
+        notes, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(
+      shopId,
+      summary.businessDate,
+      summary.shiftStart || closedAt,
+      closedAt,
+      closedBy,
+      summary.totalOrders,
+      summary.cancelledOrders,
+      summary.cancelledTotal,
+      summary.cashOrders,
+      summary.cashTotal,
+      summary.codOrders,
+      summary.codTotal,
+      summary.onlineOrders,
+      summary.onlineTotal,
+      summary.alreadyPaidOrders,
+      summary.alreadyPaidTotal,
+      summary.dineInOrders,
+      summary.dineInTotal,
+      summary.takeawayOrders,
+      summary.takeawayTotal,
+      summary.deliveryOrders,
+      summary.deliveryTotal,
+      summary.deliveryFees,
+      summary.discounts,
+      summary.netTotal,
+      notes || null,
+      closedAt
+    );
+
+    // Advance shift start marker so next shift starts fresh at Rs 0 (works 100% offline)
+    db.prepare(`
+      INSERT INTO settings (key, value, updated_at) VALUES ('last_closing_at', ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+    `).run(closedAt, closedAt);
+
+    let printed = false;
+    if (shouldPrint) {
+      printed = await printDailyClosingReport(
+        { ...summary, id: insertRes.lastInsertRowid, isFinalClosing: true, closedBy, notes },
+        { name: summary.businessName }
+      );
+    }
+
+    const closingRecord = db.prepare('SELECT * FROM daily_closings WHERE id = ?').get(insertRes.lastInsertRowid);
+    res.json({
+      success: true,
+      closing: closingRecord,
+      printed,
+      message: printed
+        ? 'Daily closing saved & slip printed!'
+        : 'Daily closing saved offline!',
+    });
+  } catch (error: any) {
+    console.error('[Reports] daily-closing/close error:', error);
+    res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+router.post('/daily-closing/print', async (req: Request, res: Response) => {
+  try {
+    const db = getDatabase();
+    ensureDailyClosingsTable(db);
+    const shopId = getActiveShopId(db, req.body?.shop_id);
+    const closingId = req.body?.closingId;
+
+    let reportData: any = null;
+    if (closingId) {
+      const row = db.prepare('SELECT * FROM daily_closings WHERE id = ?').get(closingId) as any;
+      if (!row) return res.status(404).json({ success: false, error: 'Closing record not found' });
+      const bizRow = db.prepare("SELECT value FROM settings WHERE key IN ('business_name', 'cloud_shop_name', 'shop_name') AND value != '' LIMIT 1").get() as any;
+      reportData = {
+        id: row.id,
+        isFinalClosing: true,
+        businessName: bizRow?.value || 'Sole What POS',
+        businessDate: row.business_date,
+        shiftStart: row.shift_start,
+        closedBy: row.closed_by,
+        totalOrders: row.total_orders,
+        cancelledOrders: row.cancelled_orders,
+        cancelledTotal: row.cancelled_total,
+        cashOrders: row.cash_orders,
+        cashTotal: row.cash_total,
+        codOrders: row.cod_orders,
+        codTotal: row.cod_total,
+        totalCashHand: (Number(row.cash_total) || 0) + (Number(row.cod_total) || 0),
+        onlineOrders: row.online_orders,
+        onlineTotal: row.online_total,
+        alreadyPaidOrders: row.already_paid_orders,
+        alreadyPaidTotal: row.already_paid_total,
+        totalDigital: (Number(row.online_total) || 0) + (Number(row.already_paid_total) || 0),
+        dineInOrders: row.dine_in_orders,
+        dineInTotal: row.dine_in_total,
+        takeawayOrders: row.takeaway_orders,
+        takeawayTotal: row.takeaway_total,
+        deliveryOrders: row.delivery_orders,
+        deliveryTotal: row.delivery_total,
+        deliveryFees: row.delivery_fees,
+        discounts: row.discounts,
+        netTotal: row.net_total,
+        notes: row.notes,
+      };
+    } else {
+      const rawMode = String(req.body?.mode || 'shift').toLowerCase();
+      const mode: 'shift' | 'today' | 'date' =
+        rawMode === 'today' ? 'today' : rawMode === 'date' ? 'date' : 'shift';
+      const date = req.body?.date ? String(req.body.date) : undefined;
+      reportData = buildOfflineClosingSummary(db, { shopId, mode, date });
+    }
+
+    const ok = await printDailyClosingReport(reportData, { name: reportData.businessName });
+    if (ok) {
+      res.json({ success: true, message: 'Closing report slip sent to printer!' });
+    } else {
+      res.status(502).json({ success: false, error: 'Print failed — check Counter Printer in Settings.' });
+    }
+  } catch (error: any) {
+    console.error('[Reports] daily-closing/print error:', error);
+    res.status(500).json({ success: false, error: error.message });
   }
 });
 
