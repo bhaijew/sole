@@ -2694,11 +2694,17 @@ export async function triggerVerifiedOrderPrints(localOrderId: number, cloudOrde
           footer_message: getSetting('bill_footer_message'),
         };
 
-        console.log(`[CloudSync] Auto-printing Customer Bill for verified order ${orderNumber}...`);
-        await printReceipt(localOrder, bill, business, 'classic', 'customer');
+        const copyMode = (getSetting('receipt_copies', 'customer') as 'customer' | 'business' | 'both') || 'customer';
+        console.log(`[CloudSync] Auto-printing Customer Bill (${copyMode}) for verified order ${orderNumber}...`);
+        await printReceipt(localOrder, bill, business, 'classic', copyMode);
       } catch (printBillErr) {
         console.error('[CloudSync] Failed to print Customer Bill for verified order:', printBillErr);
       }
+    }
+
+    // Brief pause between Customer Bill and KOT so thermal cutter completes cleanly on single-printer setups
+    if (autoPrintBill && autoPrintKot) {
+      await new Promise((r) => setTimeout(r, 350));
     }
 
     // 2. Auto-print Kitchen KOT

@@ -128,6 +128,16 @@ export default function SettingsPage() {
         if (res.data.currentShopId) {
           setSelectedShopId(String(res.data.currentShopId));
         }
+        if (typeof res.data.autoPrintBill === 'boolean') {
+          posSettings.setAutoPrintBill(res.data.autoPrintBill);
+          setPrintingForm((p) => ({ ...p, autoPrintBill: res.data.autoPrintBill }));
+          setSavedPrinting((p) => ({ ...p, autoPrintBill: res.data.autoPrintBill }));
+        }
+        if (typeof res.data.autoPrintKot === 'boolean') {
+          posSettings.setAutoPrintKot(res.data.autoPrintKot);
+          setPrintingForm((p) => ({ ...p, autoPrintKot: res.data.autoPrintKot }));
+          setSavedPrinting((p) => ({ ...p, autoPrintKot: res.data.autoPrintKot }));
+        }
       }
     } catch {
       // background fetch error ignored
@@ -282,6 +292,16 @@ export default function SettingsPage() {
         cloud_auto_print_kot: key === 'cloud_auto_print_kot' ? val : cloudStatus.autoPrintKot,
         cloud_auto_print_bill: key === 'cloud_auto_print_bill' ? val : cloudStatus.autoPrintBill,
       });
+      if (key === 'cloud_auto_print_bill') {
+        posSettings.setAutoPrintBill(val);
+        setPrintingForm((p) => ({ ...p, autoPrintBill: val }));
+        setSavedPrinting((p) => ({ ...p, autoPrintBill: val }));
+      }
+      if (key === 'cloud_auto_print_kot') {
+        posSettings.setAutoPrintKot(val);
+        setPrintingForm((p) => ({ ...p, autoPrintKot: val }));
+        setSavedPrinting((p) => ({ ...p, autoPrintKot: val }));
+      }
       toast.success('Setting updated');
       fetchGlobalMode();
     } catch {

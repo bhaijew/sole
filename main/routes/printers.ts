@@ -817,6 +817,11 @@ router.post('/print-order', async (req: Request, res: Response) => {
       billSuccess = await printReceipt(order, bill, business, billTemplate?.value || 'classic', copyType);
     }
 
+    // Brief pause between Bill and KOT so single-printer thermal cutters finish cleanly
+    if (printType === 'both') {
+      await new Promise((r) => setTimeout(r, 350));
+    }
+
     // 2. If KOT requested
     if (printType === 'kot' || printType === 'both') {
       const station = order.order_source === 'online' ? 'Kitchen (Online)' : 'Kitchen';

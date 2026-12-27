@@ -64,35 +64,64 @@ function generateCartItemId(productId: number, addons: Addon[], specialInstructi
   return parts.join('-');
 }
 
+export interface NormalizedVariation {
+  id: string;
+  name: string;
+  price: number;
+  is_default?: boolean;
+}
+
+export function getProductVariations(product: Product): NormalizedVariation[] {
+  if (!product?.variations || !Array.isArray(product.variations)) return [];
+  return product.variations
+    .filter((v: any) => v && String(v.name || '').trim().length > 0)
+    .map((v: any, idx: number) => ({
+      id: String(v.id || `var-${idx}`),
+      name: String(v.name).trim(),
+      price: Number(v.price) || 0,
+      is_default: Boolean(v.is_default),
+    }));
+}
+
+export function getDefaultVariationName(product: Product): string {
+  const vars = getProductVariations(product);
+  if (vars.length === 0) return '';
+  const def = vars.find((v) => v.is_default);
+  return (def || vars[0]).name;
+}
+
 export function hasProductSizes(product: Product): boolean {
-  return Boolean(
-    product.variations &&
-    Array.isArray(product.variations) &&
-    product.variations.length > 0
-  );
+  return getProductVariations(product).length > 0;
 }
 
 export function getProductPriceForSize(product: Product, size?: string): number {
   const basePrice = Number(product.price) || 0;
-  if (!size) return basePrice;
+  const vars = getProductVariations(product);
+  if (vars.length === 0) return basePrice;
 
-  // 1. Check if product has variations from database
-  if (product.variations && Array.isArray(product.variations) && product.variations.length > 0) {
-    const sLower = size.toLowerCase().trim();
-    // Normalize size matching
-    const match = product.variations.find((v: any) => {
-      const vName = String(v.name || '').toLowerCase().trim();
-      if (vName === sLower) return true;
-      if (sLower.includes('small') && vName.includes('small')) return true;
-      if (sLower.includes('medium') && (vName.includes('medium') || vName.includes('big'))) return true;
-      if (sLower === 'large' && vName === 'large') return true;
-      if ((sLower.includes('extra') || sLower === 'xl') && (vName.includes('extra') || vName.includes('xl'))) return true;
-      return false;
-    });
+  const targetSize = size || getDefaultVariationName(product);
+  if (!targetSize) return basePrice;
 
-    if (match && Number(match.price) > 0) {
-      return Number(match.price);
-    }
+  const sLower = targetSize.toLowerCase().trim();
+
+  // 1. Exact case-insensitive match first (supports custom sizes like 500ml, 1.5L, XL, Family, etc.)
+  const exactMatch = vars.find((v) => v.name.toLowerCase().trim() === sLower);
+  if (exactMatch && exactMatch.price > 0) {
+    return exactMatch.price;
+  }
+
+  // 2. Smart fallback for standard size labels
+  const match = vars.find((v) => {
+    const vName = v.name.toLowerCase().trim();
+    if (sLower.includes('small') && vName.includes('small')) return true;
+    if (sLower.includes('medium') && (vName.includes('medium') || vName.includes('big'))) return true;
+    if (sLower === 'large' && vName.includes('large') && !vName.includes('extra') && !vName.includes('xl')) return true;
+    if ((sLower.includes('extra') || sLower === 'xl') && (vName.includes('extra') || vName.includes('xl'))) return true;
+    return false;
+  });
+
+  if (match && match.price > 0) {
+    return match.price;
   }
 
   return basePrice;
@@ -123,7 +152,7 @@ export const useCartStore = create<CartState>((set, get) => ({
   addItem: (product, quantity = 1, addons = [], specialInstructions = '', size = '') => {
     const items = get().items;
     const isSized = hasProductSizes(product);
-    const effectiveSize = isSized ? (size || 'Medium') : undefined;
+    const effectiveSize = isSized ? (size || getDefaultVariationName(product) || undefined) : undefined;
     const itemId = generateCartItemId(product.id, addons, specialInstructions, effectiveSize);
     const existing = items.find((i) => i.id === itemId);
     const unitPrice = isSized ? getProductPriceForSize(product, effectiveSize) : (Number(product.price) || 0);

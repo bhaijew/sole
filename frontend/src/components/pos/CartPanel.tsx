@@ -6,7 +6,7 @@ import {
   Plus, Minus, Trash2, User, X, Phone, Hash, Sparkles, MessageSquare,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { useCartStore, getProductPriceForSize, hasProductSizes } from '@/store/cart';
+import { useCartStore, getProductPriceForSize, hasProductSizes, getProductVariations } from '@/store/cart';
 import type { Table, Customer } from '@/lib/types';
 import api from '@/lib/api';
 
@@ -418,25 +418,26 @@ export default function CartPanel({
                     </p>
                   )}
 
-                  {/* Size Selector: Small, Medium, Large, Extra Large (Only for Pizza / products with variations) */}
+                  {/* Dynamic Size / Variation Selector (Supports Pizza sizes, Drink 500ml/1.5L, XL, Family, etc.) */}
                   {hasProductSizes(item.product) && (
                     <div className="flex items-center gap-1 my-1 flex-wrap">
-                      {(['Small', 'Medium', 'Large', 'Extra Large'] as const).map((sz) => {
-                        const isCurrentSize = item.size?.toLowerCase() === sz.toLowerCase();
-                        const szPrice = getProductPriceForSize(item.product, sz);
+                      {getProductVariations(item.product).map((v) => {
+                        const isCurrentSize = item.size?.toLowerCase().trim() === v.name.toLowerCase().trim();
+                        const szPrice = v.price > 0 ? v.price : getProductPriceForSize(item.product, v.name);
+                        const label = v.name.toLowerCase() === 'extra large' ? 'XL' : v.name;
                         return (
                           <button
-                            key={sz}
+                            key={v.id}
                             type="button"
-                            onClick={() => cart.updateItemSize(item.id, sz)}
+                            onClick={() => cart.updateItemSize(item.id, v.name)}
                             className={`px-1.5 py-0.5 rounded text-[10px] font-bold transition-all ${
                               isCurrentSize
                                 ? 'bg-orange-600 text-white shadow-xs'
                                 : 'bg-gray-100 hover:bg-gray-200 text-gray-600 border border-gray-200'
                             }`}
-                            title={`${sz}: ${currency}${szPrice}`}
+                            title={`${v.name}: ${currency}${szPrice}`}
                           >
-                            {sz === 'Extra Large' ? 'XL' : sz} {szPrice > 0 && `(${currency}${szPrice})`}
+                            {label} {szPrice > 0 && `(${currency}${szPrice})`}
                           </button>
                         );
                       })}

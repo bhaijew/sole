@@ -127,6 +127,24 @@ export const usePrinterStore = create<PrinterState>()(
           }
 
           // ESC/POS thermal path
+          if (!printerService.isConnected) {
+            // Desktop backend printer path — let backend thermal.ts format & honor receipt_copies directly
+            try {
+              const res = await api.post('/printers/print-bill', {
+                billId: bill.id,
+                orderId: bill.order_id,
+                ...(opts?.copyType ? { copyType: opts.copyType } : {}),
+              });
+              if (!res.data?.success) {
+                throw new Error(res.data?.error || 'Failed to print bill');
+              }
+            } catch (backendErr: any) {
+              const errMsg = backendErr.response?.data?.error || backendErr.message || 'Thermal printer error';
+              throw new Error(errMsg);
+            }
+            return;
+          }
+
           const { paperWidth } = get();
           const builderOpts: ReceiptOptions = {
             ...opts,
@@ -153,25 +171,7 @@ export const usePrinterStore = create<PrinterState>()(
           }
 
           set({ lastPrintedBytes: bytes });
-
-          if (printerService.isConnected) {
-            await printerService.print(bytes);
-          } else {
-            // Desktop backend printer path
-            try {
-              const res = await api.post('/printers/print-bill', {
-                billId: bill.id,
-                orderId: bill.order_id,
-                copyType,
-              });
-              if (!res.data?.success) {
-                throw new Error(res.data?.error || 'Failed to print bill');
-              }
-            } catch (backendErr: any) {
-              const errMsg = backendErr.response?.data?.error || backendErr.message || 'Thermal printer error';
-              throw new Error(errMsg);
-            }
-          }
+          await printerService.print(bytes);
         } catch (err) {
           set({ lastError: (err as Error).message });
           throw err;
@@ -214,14 +214,8 @@ export const usePrinterStore = create<PrinterState>()(
       printKot: async (order, opts) => {
         set({ lastError: null });
         try {
-          const { paperWidth } = get();
-          const bytes = buildKotBytes(order, { ...opts, paperWidth });
-          set({ lastPrintedBytes: bytes });
-          
           if (get().printMethod === 'escpos') {
-            if (printerService.isConnected) {
-              await printerService.print(bytes);
-            } else {
+            if (!printerService.isConnected) {
               try {
                 const res = await api.post('/printers/print-kot', {
                   orderId: order.id,
@@ -234,7 +228,12 @@ export const usePrinterStore = create<PrinterState>()(
                 const errMsg = backendErr.response?.data?.error || backendErr.message || 'Thermal printer error';
                 throw new Error(errMsg);
               }
+              return;
             }
+            const { paperWidth } = get();
+            const bytes = buildKotBytes(order, { ...opts, paperWidth });
+            set({ lastPrintedBytes: bytes });
+            await printerService.print(bytes);
           } else {
             throw new Error('Browser print mode - use printViaBrowser instead');
           }

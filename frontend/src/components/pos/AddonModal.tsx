@@ -3,7 +3,7 @@
 import { useState } from 'react';
 import { X, Plus, Minus } from 'lucide-react';
 import { Button } from '@/components/ui/button';
-import { getProductPriceForSize, hasProductSizes } from '@/store/cart';
+import { getProductPriceForSize, hasProductSizes, getProductVariations, getDefaultVariationName } from '@/store/cart';
 import type { Product, Addon, AddonGroup } from '@/lib/types';
 
 interface Props {
@@ -14,10 +14,11 @@ interface Props {
 }
 
 export default function AddonModal({ product, currency, onAdd, onClose }: Props) {
+  const variations = getProductVariations(product);
   const [selected, setSelected] = useState<Record<number, Addon[]>>({});
   const [quantity, setQuantity] = useState(1);
   const [instructions, setInstructions] = useState('');
-  const [selectedSize, setSelectedSize] = useState<string>('Medium');
+  const [selectedSize, setSelectedSize] = useState<string>(() => getDefaultVariationName(product));
 
   const groups = product.addon_groups || [];
 
@@ -67,29 +68,40 @@ export default function AddonModal({ product, currency, onAdd, onClose }: Props)
           </button>
         </div>
 
-        {/* Pizza / Item Size Selector with Real Database Prices (Only if product has variations) */}
-        {hasProductSizes(product) && (
+        {/* Dynamic Size / Variation Selector with Real Database Names & Prices */}
+        {hasProductSizes(product) && variations.length > 0 && (
           <div className="px-5 pt-3 pb-2 border-b border-gray-100 bg-gray-50/70">
             <label className="text-xs font-bold text-gray-700 block mb-1.5 uppercase tracking-wider">
               Select Size & Price:
             </label>
-            <div className="grid grid-cols-4 gap-1.5">
-              {(['Small', 'Medium', 'Large', 'Extra Large'] as const).map((sz) => {
-                const szPrice = getProductPriceForSize(product, sz);
+            <div
+              className={`grid gap-1.5 ${
+                variations.length === 1
+                  ? 'grid-cols-1'
+                  : variations.length === 2
+                  ? 'grid-cols-2'
+                  : variations.length === 3
+                  ? 'grid-cols-3'
+                  : 'grid-cols-2 sm:grid-cols-4'
+              }`}
+            >
+              {variations.map((v) => {
+                const isSelectedVar = selectedSize.toLowerCase().trim() === v.name.toLowerCase().trim();
+                const displayLabel = v.name.toLowerCase() === 'extra large' ? 'XL' : v.name;
                 return (
                   <button
-                    key={sz}
+                    key={v.id}
                     type="button"
-                    onClick={() => setSelectedSize(sz)}
-                    className={`py-1.5 px-1.5 rounded-lg text-xs font-bold transition-all flex flex-col items-center justify-center ${
-                      selectedSize === sz
+                    onClick={() => setSelectedSize(v.name)}
+                    className={`py-1.5 px-2 rounded-lg text-xs font-bold transition-all flex flex-col items-center justify-center text-center ${
+                      isSelectedVar
                         ? 'bg-orange-600 text-white shadow-xs'
                         : 'bg-white text-gray-700 border border-gray-200 hover:bg-gray-100'
                     }`}
                   >
-                    <span>{sz === 'Extra Large' ? 'XL' : sz}</span>
-                    <span className={`text-[10px] ${selectedSize === sz ? 'text-white/90' : 'text-orange-600'} font-black`}>
-                      {currency}{szPrice}
+                    <span className="leading-tight break-words">{displayLabel}</span>
+                    <span className={`text-[10px] ${isSelectedVar ? 'text-white/90' : 'text-orange-600'} font-black`}>
+                      {currency}{(v.price > 0 ? v.price : getProductPriceForSize(product, v.name)).toLocaleString()}
                     </span>
                   </button>
                 );

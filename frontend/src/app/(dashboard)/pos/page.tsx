@@ -34,7 +34,26 @@ export default function POSPage() {
   const [addonProduct, setAddonProduct] = useState<Product | null>(null);
 
   const currency = currentTenant?.currency === 'THB' ? '฿' : (currentTenant?.currency === 'INR' ? '₹' : 'Rs ');
-  const { printBill, printKot } = usePrinterStore();
+  const { printBill, printKot, printMethod } = usePrinterStore();
+
+  // Sync SQLite cloud auto-print settings into local POS store & cart toggles on mount
+  useEffect(() => {
+    api.get('/cloud-sync/status')
+      .then((res) => {
+        if (res.data?.success) {
+          const settingsStore = usePosSettingsStore.getState();
+          if (typeof res.data.autoPrintBill === 'boolean') {
+            settingsStore.setAutoPrintBill(res.data.autoPrintBill);
+            useCartStore.getState().setPrintReceipt(res.data.autoPrintBill);
+          }
+          if (typeof res.data.autoPrintKot === 'boolean') {
+            settingsStore.setAutoPrintKot(res.data.autoPrintKot);
+            useCartStore.getState().setPrintKot(res.data.autoPrintKot);
+          }
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let isMounted = true;
@@ -197,7 +216,8 @@ export default function POSPage() {
       cart.clearCart();
       setMobileCartOpen(false);
 
-      // Auto-generate bill, mark as paid with selected payment method (cash/online), and print directly
+      // 1. Auto-generate bill & mark as paid for accounting/closing records (non-blocking for printing)
+      let billForBrowserPrint: any = null;
       try {
         const billRes = await api.post('/bills/generate', { order_id: data.order.id });
         const generatedBill = billRes.data?.bill;
@@ -208,68 +228,88 @@ export default function POSPage() {
               method: chosenPaymentMethod,
               amount: generatedBill.total,
             });
-            const paidBill = payRes.data?.bill || generatedBill;
-
-            const finalCustomerObj = (paidBill.order?.customer || data.order?.customer) || (customerName || customerPhone ? { name: customerName || '', phone: customerPhone || '' } : undefined);
-            const billToPrint = {
-              ...paidBill,
-              payment_method: chosenPaymentMethod,
-              order: {
-                ...(paidBill.order || data.order),
-                payment_method: chosenPaymentMethod,
-                customer_name: data.order?.customer_name || customerName,
-                customer_phone: data.order?.customer_phone || customerPhone,
-                delivery_address: data.order?.delivery_address || deliveryAddress,
-                customer: finalCustomerObj,
-              },
-            };
-
-            if (shouldPrintBill && autoPrintBill && currentTenant) {
-              await printBill(billToPrint, {
-                business_name: currentTenant.business_name,
-                currency,
-              });
-            }
+            billForBrowserPrint = payRes.data?.bill || generatedBill;
           } catch {
-            const finalCustomerObj = (generatedBill.order?.customer || data.order?.customer) || (customerName || customerPhone ? { name: customerName || '', phone: customerPhone || '' } : undefined);
-            const billToPrint = {
-              ...generatedBill,
-              payment_method: chosenPaymentMethod,
-              order: {
-                ...(generatedBill.order || data.order),
-                payment_method: chosenPaymentMethod,
-                customer_name: data.order?.customer_name || customerName,
-                customer_phone: data.order?.customer_phone || customerPhone,
-                delivery_address: data.order?.delivery_address || deliveryAddress,
-                customer: finalCustomerObj,
-              },
-            };
-            if (shouldPrintBill && autoPrintBill && currentTenant) {
-              await printBill(billToPrint, {
-                business_name: currentTenant.business_name,
-                currency,
-              });
-            }
+            billForBrowserPrint = generatedBill;
           }
         }
       } catch (billErr) {
-        console.error('Auto bill generation failed:', billErr);
+        console.error('Auto bill generation error (printing will still proceed):', billErr);
       }
 
-      if (shouldPrintKot && autoPrintKot) {
-        try {
+      // 2. Reliable Automatic Slip Printing (Customer Copy & Kitchen KOT)
+      // Respects cart checkboxes (synced with Printing settings); never gated on currentTenant or bill generation!
+      const willPrintBill = Boolean(shouldPrintBill);
+      const willPrintKot = Boolean(shouldPrintKot);
+
+      if (willPrintBill || willPrintKot) {
+        if (printMethod !== 'browser') {
+          // Desktop ESC/POS backend path: single reliable call handles Customer Copy + KOT sequentially & prevents duplicate Realtime echoes
+          const printType = willPrintBill && willPrintKot ? 'both' : (willPrintBill ? 'bill' : 'kot');
+          try {
+            const printRes = await api.post('/printers/print-order', {
+              orderId: data.order.id,
+              printType,
+            });
+            if (!printRes.data?.success) {
+              toast.error(printRes.data?.error || 'Auto-print failed — check printer connection');
+            } else if (willPrintBill && printRes.data?.billSuccess === false) {
+              toast.error('Customer Copy print failed — check Counter Printer in Settings');
+            } else if (willPrintKot && printRes.data?.kotSuccess === false) {
+              toast.error('KOT print failed — check Kitchen Printer in Settings');
+            }
+          } catch (printErr: any) {
+            console.error('Auto-print error:', printErr);
+            const errMsg = printErr?.response?.data?.error || 'Slip print failed — check printer connection';
+            toast.error(errMsg);
+          }
+        } else {
+          // Browser print dialog fallback
           const finalCustomerObj = data.order?.customer || (customerName || customerPhone ? { name: customerName || '', phone: customerPhone || '' } : undefined);
-          const orderForKot = {
-            ...data.order,
-            payment_method: chosenPaymentMethod,
-            customer_name: data.order?.customer_name || customerName,
-            customer_phone: data.order?.customer_phone || customerPhone,
-            delivery_address: data.order?.delivery_address || deliveryAddress,
-            customer: finalCustomerObj,
-          };
-          await printKot(orderForKot as Order);
-        } catch {
-          toast.error('KOT print failed — check printer connection');
+          if (willPrintBill) {
+            try {
+              const billToPrint = {
+                ...(billForBrowserPrint || {
+                  id: data.order.id,
+                  order_id: data.order.id,
+                  bill_number: data.order.order_number,
+                  subtotal: data.order.subtotal || data.order.total,
+                  total: data.order.total,
+                  created_at: data.order.created_at,
+                }),
+                payment_method: chosenPaymentMethod,
+                order: {
+                  ...(billForBrowserPrint?.order || data.order),
+                  payment_method: chosenPaymentMethod,
+                  customer_name: data.order?.customer_name || customerName,
+                  customer_phone: data.order?.customer_phone || customerPhone,
+                  delivery_address: data.order?.delivery_address || deliveryAddress,
+                  customer: finalCustomerObj,
+                },
+              };
+              await printBill(billToPrint, {
+                business_name: currentTenant?.business_name || 'Sole What POS',
+                currency,
+              });
+            } catch {
+              toast.error('Customer Copy print failed — check printer settings');
+            }
+          }
+          if (willPrintKot) {
+            try {
+              const orderForKot = {
+                ...data.order,
+                payment_method: chosenPaymentMethod,
+                customer_name: data.order?.customer_name || customerName,
+                customer_phone: data.order?.customer_phone || customerPhone,
+                delivery_address: data.order?.delivery_address || deliveryAddress,
+                customer: finalCustomerObj,
+              };
+              await printKot(orderForKot as Order);
+            } catch {
+              toast.error('KOT print failed — check printer connection');
+            }
+          }
         }
       }
     } catch (err: unknown) {

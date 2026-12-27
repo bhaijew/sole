@@ -266,7 +266,7 @@ router.post('/', async (req: Request, res: Response) => {
               if (vName === sLower) return true;
               if (sLower.includes('small') && vName.includes('small')) return true;
               if (sLower.includes('medium') && (vName.includes('medium') || vName.includes('big'))) return true;
-              if (sLower === 'large' && vName === 'large') return true;
+              if (sLower === 'large' && vName.includes('large') && !vName.includes('extra') && !vName.includes('xl')) return true;
               if ((sLower.includes('extra') || sLower === 'xl') && (vName.includes('extra') || vName.includes('xl'))) return true;
               return false;
             });
