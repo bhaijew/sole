@@ -1,5 +1,6 @@
 'use client';
 
+import { useMemo } from 'react';
 import { Search, SlidersHorizontal } from 'lucide-react';
 import type { Category, Product } from '@/lib/types';
 import { useCartStore } from '@/store/cart';
@@ -49,11 +50,14 @@ export default function ProductGrid({
   const cart = useCartStore();
   const { showProductImages } = usePosSettingsStore();
 
-  const filtered = products.filter((p) => {
-    const matchCat = !selectedCategory || p.category_id === selectedCategory;
-    const matchSearch = !search || p.name.toLowerCase().includes(search.toLowerCase());
-    return matchCat && matchSearch;
-  });
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return products.filter((p) => {
+      const matchCat = !selectedCategory || p.category_id === selectedCategory;
+      const matchSearch = !q || p.name.toLowerCase().includes(q);
+      return matchCat && matchSearch;
+    });
+  }, [products, selectedCategory, search]);
 
   return (
     <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
@@ -122,7 +126,7 @@ export default function ProductGrid({
                 {showProductImages && (
                   <div className={`w-full aspect-square ${bgColor} rounded-lg mb-3 flex items-center justify-center text-3xl relative`}>
                     {product.image_url ? (
-                      <img src={product.image_url} alt={product.name} className="w-full h-full object-cover rounded-lg" />
+                      <img src={product.image_url} alt={product.name} loading="lazy" decoding="async" className="w-full h-full object-cover rounded-lg" />
                     ) : (
                       <span className="text-2xl font-bold text-gray-300">
                         {product.name.charAt(0)}

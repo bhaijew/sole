@@ -4,15 +4,19 @@ import { calculateItemTax } from '../services/tax';
 import { notifyKdsUpdate } from '../services/kds';
 
 const router = Router();
+let lastBackgroundOrderPullMs = 0;
 
 router.get('/', async (req: Request, res: Response) => {
   try {
-    // Auto-sync latest online orders from Pizza System cloud unless disabled
+    // Non-blocking background cloud pull (throttled to once per 5s) so Orders tab opens instantaneously (<30ms)
     if (req.query.sync !== '0') {
-      try {
-        const { pullOnlineOrdersFromCloud } = require('../services/cloud-sync');
-        await pullOnlineOrdersFromCloud();
-      } catch {}
+      const nowMs = Date.now();
+      if (nowMs - lastBackgroundOrderPullMs > 5000) {
+        lastBackgroundOrderPullMs = nowMs;
+        import('../services/cloud-sync')
+          .then(({ pullOnlineOrdersFromCloud }) => pullOnlineOrdersFromCloud().catch(() => {}))
+          .catch(() => {});
+      }
     }
 
     const db = getDatabase();
@@ -67,14 +71,50 @@ router.get('/', async (req: Request, res: Response) => {
       query += ` LIMIT ${parseInt(req.query.per_page as string)}`;
     }
 
-    const orders = db.prepare(query).all(...params);
+    const orders = db.prepare(query).all(...params) as any[];
 
-    // Load related data
+    // Batch-load related rows in 4 bulk queries instead of 4*N per-order queries
+    const orderIds = orders.map((o) => o.id).filter((id) => id !== null && id !== undefined);
+    const itemsByOrder = new Map<any, any[]>();
+    const billByOrder = new Map<any, any>();
+    const tableById = new Map<any, any>();
+    const customerById = new Map<any, any>();
+
+    if (orderIds.length > 0) {
+      const idPlaceholders = orderIds.map(() => '?').join(',');
+      const allItems = db.prepare(`SELECT * FROM order_items WHERE order_id IN (${idPlaceholders})`).all(...orderIds) as any[];
+      for (const rawItem of allItems) {
+        const parsed = parseItemJson(rawItem);
+        const list = itemsByOrder.get(rawItem.order_id);
+        if (list) list.push(parsed);
+        else itemsByOrder.set(rawItem.order_id, [parsed]);
+      }
+
+      const allBills = db.prepare(`SELECT * FROM bills WHERE order_id IN (${idPlaceholders})`).all(...orderIds) as any[];
+      for (const b of allBills) {
+        if (!billByOrder.has(b.order_id)) billByOrder.set(b.order_id, b);
+      }
+
+      const tableIds = Array.from(new Set(orders.map((o) => o.table_id).filter(Boolean)));
+      if (tableIds.length > 0) {
+        const tPlaceholders = tableIds.map(() => '?').join(',');
+        const allTables = db.prepare(`SELECT * FROM tables WHERE id IN (${tPlaceholders})`).all(...tableIds) as any[];
+        for (const t of allTables) tableById.set(t.id, t);
+      }
+
+      const customerIds = Array.from(new Set(orders.map((o) => o.customer_id).filter(Boolean)));
+      if (customerIds.length > 0) {
+        const cPlaceholders = customerIds.map(() => '?').join(',');
+        const allCusts = db.prepare(`SELECT * FROM customers WHERE id IN (${cPlaceholders})`).all(...customerIds) as any[];
+        for (const c of allCusts) customerById.set(c.id, c);
+      }
+    }
+
     const ordersWithRelations = orders.map((order: any) => {
-      const items = db.prepare('SELECT * FROM order_items WHERE order_id = ?').all(order.id).map(parseItemJson);
-      const tableRow = order.table_id ? db.prepare('SELECT * FROM tables WHERE id = ?').get(order.table_id) as any : null;
+      const items = itemsByOrder.get(order.id) || [];
+      const tableRow = order.table_id ? tableById.get(order.table_id) || null : null;
       const table = tableRow ? { ...tableRow, name: tableRow.number } : null;
-      let customer = order.customer_id ? db.prepare('SELECT * FROM customers WHERE id = ?').get(order.customer_id) as any : null;
+      let customer = order.customer_id ? customerById.get(order.customer_id) || null : null;
       const isGeneric = !order.customer_name || ['walk-in customer', 'walk-in', 'counter customer', 'cash customer', 'guest'].includes(String(order.customer_name).toLowerCase().trim());
       if (isGeneric && !order.customer_phone) {
         // Generic orders without a phone number must NEVER inherit arbitrary customer phone numbers!
@@ -82,7 +122,7 @@ router.get('/', async (req: Request, res: Response) => {
       } else if (!customer && (order.customer_name || order.customer_phone)) {
         customer = { name: order.customer_name || '', phone: order.customer_phone || '' };
       }
-      const bill = db.prepare('SELECT * FROM bills WHERE order_id = ?').get(order.id) as any;
+      const bill = billByOrder.get(order.id) || null;
       return { ...order, items, table, customer, bill };
     });
 

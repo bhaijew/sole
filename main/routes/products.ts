@@ -34,21 +34,38 @@ router.get('/', (req: Request, res: Response) => {
 
     query += ' ORDER BY sort_order, name';
 
-    const products = db.prepare(query).all(...params);
+    const products = db.prepare(query).all(...params) as any[];
 
-    // Load category and addon groups for each product
+    // Batch-load categories, addon_groups, and addons in 4 bulk queries instead of 4*N loop queries
+    const categoryMap = new Map<any, any>();
+    for (const c of db.prepare('SELECT * FROM categories').all() as any[]) {
+      categoryMap.set(c.id, c);
+    }
+
+    const addonsByGroup = new Map<any, any[]>();
+    for (const a of db.prepare('SELECT * FROM addons').all() as any[]) {
+      const arr = addonsByGroup.get(a.addon_group_id);
+      if (arr) arr.push(a);
+      else addonsByGroup.set(a.addon_group_id, [a]);
+    }
+
+    const groupMap = new Map<any, any>();
+    for (const g of db.prepare('SELECT * FROM addon_groups').all() as any[]) {
+      groupMap.set(g.id, { ...g, addons: addonsByGroup.get(g.id) || [] });
+    }
+
+    const groupsByProduct = new Map<any, any[]>();
+    for (const link of db.prepare('SELECT product_id, addon_group_id FROM addon_group_product').all() as any[]) {
+      const grp = groupMap.get(link.addon_group_id);
+      if (!grp) continue;
+      const arr = groupsByProduct.get(link.product_id);
+      if (arr) arr.push(grp);
+      else groupsByProduct.set(link.product_id, [grp]);
+    }
+
     const productsWithRelations = products.map((product: any) => {
-      const category = db.prepare('SELECT * FROM categories WHERE id = ?').get(product.category_id);
-      const addonGroupIds = db.prepare('SELECT addon_group_id FROM addon_group_product WHERE product_id = ?').all(product.id).map((r: any) => r.addon_group_id);
-      const addonGroups = addonGroupIds.length > 0
-        ? db.prepare(`SELECT * FROM addon_groups WHERE id IN (${addonGroupIds.map(() => '?').join(',')})`).all(...addonGroupIds)
-        : [];
-      
-      // Load addons for each group
-      const addonGroupsWithAddons = addonGroups.map((group: any) => {
-        const addons = db.prepare('SELECT * FROM addons WHERE addon_group_id = ?').all(group.id);
-        return { ...group, addons };
-      });
+      const category = product.category_id ? categoryMap.get(product.category_id) || undefined : undefined;
+      const addonGroupsWithAddons = groupsByProduct.get(product.id) || [];
 
       // Parse variations and extra toppings stored in tags
       let variations: any[] = [];

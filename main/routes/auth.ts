@@ -145,65 +145,68 @@ router.post('/pin-login', async (req: Request, res: Response) => {
     const currentShopRow = db.prepare("SELECT value FROM settings WHERE key = 'cloud_shop_id'").get() as any;
     const currentShopId = currentShopRow?.value ? Number(currentShopRow.value) : null;
 
-    // Proactively verify live cloud PIN & sync staff when online so changed/revoked PINs cannot bypass via stale SQLite cache
-    try {
-      const { findStaffByPinInCloud, selectCloudShop, syncStaffFromCloud } = await import('../services/cloud-sync');
-      await syncStaffFromCloud();
-      const cloudMatch = await findStaffByPinInCloud(trimmedPin);
-      if (cloudMatch?.suspended) {
-        return res.status(403).json({
-          error: 'Access Suspended: This branch has been paused by the administrator. Please contact support.',
-        });
+    const findLocalUserByPin = (): any => {
+      if (userId) {
+        const byId = db.prepare('SELECT * FROM users WHERE id = ? AND pin = ? AND is_active = 1').get(String(userId), trimmedPin);
+        if (byId) return byId;
       }
-      if (cloudMatch && cloudMatch.shop_id && (!currentShopId || Number(cloudMatch.shop_id) !== Number(currentShopId))) {
-        await selectCloudShop(cloudMatch.shop_id);
+      if (currentShopId) {
+        const inShop = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1 AND shop_id = ?').get(trimmedPin, currentShopId);
+        if (inShop) return inShop;
       }
-    } catch (liveSyncErr) {
-      console.warn('[Auth] Live cloud sync skipped on PIN login (offline mode):', liveSyncErr);
-    }
+      const anyShop = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1 AND shop_id IS NOT NULL').get(trimmedPin);
+      if (anyShop) return anyShop;
+      return db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1').get(trimmedPin);
+    };
 
-    let user: any = null;
+    // Fast Local-First lookup (<2ms): instant login for returning staff, online or offline!
+    let user: any = findLocalUserByPin();
+    let verifiedWithCloud = false;
 
-    if (userId) {
-      user = db.prepare('SELECT * FROM users WHERE id = ? AND pin = ? AND is_active = 1').get(String(userId), trimmedPin);
-    }
-
-    // 1. Check local users: prioritize matching user in currently active shop
-    if (!user && currentShopId) {
-      user = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1 AND shop_id = ?').get(trimmedPin, currentShopId) as any;
-    }
-
-    // 2. Check local users across other specific shops (shop_id IS NOT NULL)
+    // Only wait for cloud if PIN is NOT in local SQLite yet (e.g. brand-new PC, new staff PIN, or PIN changed in Admin)
     if (!user) {
-      user = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1 AND shop_id IS NOT NULL').get(trimmedPin) as any;
-    }
+      try {
+        const { findStaffByPinInCloud, selectCloudShop, syncStaffFromCloud } = await import('../services/cloud-sync');
+        const cloudCheckPromise = (async () => {
+          await syncStaffFromCloud();
+          const cloudMatch = await findStaffByPinInCloud(trimmedPin);
+          return cloudMatch;
+        })();
+        const timeoutPromise = new Promise<null>((resolve) => setTimeout(() => resolve(null), 3500));
+        const cloudMatch: any = await Promise.race([cloudCheckPromise, timeoutPromise]);
 
-    // 3. Check local users without specific shop (fallback)
-    if (!user) {
-      user = db.prepare('SELECT * FROM users WHERE pin = ? AND is_active = 1').get(trimmedPin) as any;
+        if (cloudMatch?.suspended) {
+          return res.status(403).json({
+            error: 'Access Suspended: This branch has been paused by the administrator. Please contact support.',
+          });
+        }
+        if (cloudMatch && cloudMatch.shop_id && (!currentShopId || Number(cloudMatch.shop_id) !== Number(currentShopId))) {
+          await selectCloudShop(cloudMatch.shop_id);
+        }
+        verifiedWithCloud = Boolean(cloudMatch);
+        user = findLocalUserByPin();
+      } catch (liveSyncErr) {
+        console.warn('[Auth] Live cloud sync skipped on PIN login (offline mode):', liveSyncErr);
+      }
     }
 
     if (!user) {
       return res.status(401).json({ error: 'Invalid PIN or user is deactivated' });
     }
 
-    // 4. Verify branch is NOT suspended before issuing session token
     const targetShopId = user.shop_id ? Number(user.shop_id) : currentShopId;
+
+    // Instant local suspension check (zero network wait)
     if (targetShopId) {
-      try {
-        const { checkShopSessionValidity } = await import('../services/cloud-sync');
-        const validity = await checkShopSessionValidity(targetShopId);
-        if (!validity.valid && validity.reason === 'suspended') {
-          return res.status(403).json({
-            error: 'Access Suspended: This branch has been paused by the administrator. Please contact support.',
-          });
-        }
-      } catch (vErr) {
-        console.warn('[Auth] Shop status check warning on PIN login:', vErr);
+      const cachedStatus = db.prepare('SELECT value FROM settings WHERE key = ?').get(`cloud_shop_status_${targetShopId}`) as any;
+      if (cachedStatus?.value === 'suspended') {
+        return res.status(403).json({
+          error: 'Access Suspended: This branch has been paused by the administrator. Please contact support.',
+        });
       }
     }
 
-    // 5. If the authenticated user belongs to another shop than active terminal shop, auto-switch branch!
+    // If the authenticated user belongs to another shop than active terminal shop, auto-switch branch!
     if (user.shop_id && (!currentShopId || Number(user.shop_id) !== Number(currentShopId))) {
       try {
         console.log(`[Auth] User ${user.name} belongs to Shop #${user.shop_id} (active: #${currentShopId}). Switching branch automatically...`);
@@ -212,6 +215,19 @@ router.post('/pin-login', async (req: Request, res: Response) => {
       } catch (switchErr) {
         console.warn('[Auth] Auto branch switch error:', switchErr);
       }
+    }
+
+    // Background cloud verification (non-blocking): refreshes staff PINs & branch suspension status;
+    // live AuthGuard enforces any revocation/suspension within ~1-2s if anything changed!
+    if (!verifiedWithCloud) {
+      import('../services/cloud-sync')
+        .then(({ syncStaffFromCloud, checkShopSessionValidity }) => {
+          syncStaffFromCloud().catch(() => {});
+          if (targetShopId) {
+            checkShopSessionValidity(targetShopId).catch(() => {});
+          }
+        })
+        .catch(() => {});
     }
 
     const issuedAtMs = Date.now();

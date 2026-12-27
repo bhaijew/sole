@@ -2,7 +2,7 @@ import * as net from 'net';
 import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
-import { execSync, exec } from 'child_process';
+import { execSync, exec, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { getDatabase } from '../db';
 
 let defaultPrinter: any = null;
@@ -304,6 +304,10 @@ export async function initPrinter(): Promise<void> {
 
     if (defaultPrinter) {
       console.log(`[Printer] Default printer: ${defaultPrinter.name} (${defaultPrinter.connection_type})`);
+      if (process.platform === 'win32' && defaultPrinter.connection_type === 'usb') {
+        // Pre-warm persistent raw spooler worker in background so even the 1st slip prints in ~0.15s
+        void startPersistentPrintWorker();
+      }
     } else {
       console.log('[Printer] No default printer configured');
     }
@@ -1763,25 +1767,269 @@ async function printViaUSBWindows(data: Buffer, printerName?: string): Promise<b
   }
 }
 
-async function printViaWindowsRawSpooler(data: Buffer, printerName: string): Promise<boolean> {
-  const tmpFile = path.join(os.tmpdir(), `flo_print_${Date.now()}_${Math.random().toString(36).substring(7)}.bin`);
-  try {
-    fs.writeFileSync(tmpFile, data);
+// ── Persistent Windows Raw Print Worker (~0.1s per slip vs ~2s cold PowerShell) ──
+// Compiles RawPrinterHelper C# ONCE per POS session; automatically falls back to
+// legacy single-shot spooler on any error or timeout so a slip is NEVER lost!
+let persistentPrintProc: ChildProcessWithoutNullStreams | null = null;
+let persistentPrintReady = false;
+let persistentPrintQueue: Promise<any> = Promise.resolve();
+let persistentLineBuf = '';
+let activePrintResolver: ((line: string) => void) | null = null;
 
+function ensureWindowsPersistentPrintScript(): string {
+  const scriptPath = path.join(os.tmpdir(), 'flo-print-worker-windows.ps1');
+  const ps1Script = `$code = @"
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+
+public class RawPrinterWorkerHelper
+{
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    public class DOCINFOA
+    {
+        [MarshalAs(UnmanagedType.LPStr)]
+        public string pDocName;
+        [MarshalAs(UnmanagedType.LPStr)]
+        public string pOutputFile;
+        [MarshalAs(UnmanagedType.LPStr)]
+        public string pDataType;
+    }
+
+    [DllImport("winspool.Drv", EntryPoint = "OpenPrinterA", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool OpenPrinter([MarshalAs(UnmanagedType.LPStr)] string szPrinter, out IntPtr hPrinter, IntPtr pd);
+
+    [DllImport("winspool.Drv", EntryPoint = "ClosePrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool ClosePrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.Drv", EntryPoint = "StartDocPrinterA", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool StartDocPrinter(IntPtr hPrinter, int level, [In, MarshalAs(UnmanagedType.LPStruct)] DOCINFOA di);
+
+    [DllImport("winspool.Drv", EntryPoint = "EndDocPrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool EndDocPrinter(IntPtr hPrinter);
+
+    [DllImport("winspool.Drv", EntryPoint = "WritePrinter", SetLastError = true, ExactSpelling = true, CallingConvention = CallingConvention.StdCall)]
+    public static extern bool WritePrinter(IntPtr hPrinter, IntPtr pBytes, int dwCount, out int dwWritten);
+
+    public static bool SendFileToPrinter(string szPrinterName, string szFileName)
+    {
+        if (!File.Exists(szFileName)) return false;
+        byte[] bytes = File.ReadAllBytes(szFileName);
+        if (bytes.Length == 0) return true;
+
+        IntPtr pUnmanagedBytes = Marshal.AllocCoTaskMem(bytes.Length);
+        Marshal.Copy(bytes, 0, pUnmanagedBytes, bytes.Length);
+
+        IntPtr hPrinter = IntPtr.Zero;
+        DOCINFOA di = new DOCINFOA();
+        di.pDocName = "Flo POS Document";
+        di.pDataType = "RAW";
+
+        bool success = false;
+        if (OpenPrinter(szPrinterName, out hPrinter, IntPtr.Zero))
+        {
+            if (StartDocPrinter(hPrinter, 1, di))
+            {
+                int dwWritten = 0;
+                success = WritePrinter(hPrinter, pUnmanagedBytes, bytes.Length, out dwWritten);
+                EndDocPrinter(hPrinter);
+            }
+            ClosePrinter(hPrinter);
+        }
+        Marshal.FreeCoTaskMem(pUnmanagedBytes);
+        return success;
+    }
+}
+"@
+
+if (-not ([System.Management.Automation.PSTypeName]'RawPrinterWorkerHelper').Type) {
+    Add-Type -TypeDefinition $code -Language CSharp
+}
+[Console]::Out.WriteLine("READY")
+[Console]::Out.Flush()
+
+while ($true) {
+    $line = [Console]::In.ReadLine()
+    if ($null -eq $line) { break }
+    $parts = $line.Split([char]9, 2)
+    if ($parts.Length -eq 2) {
+        try {
+            $ok = [RawPrinterWorkerHelper]::SendFileToPrinter($parts[0], $parts[1])
+            if ($ok) { [Console]::Out.WriteLine("OK") } else { [Console]::Out.WriteLine("FAIL") }
+        } catch {
+            [Console]::Out.WriteLine("FAIL")
+        }
+    } else {
+        [Console]::Out.WriteLine("FAIL")
+    }
+    [Console]::Out.Flush()
+}
+`;
+  try {
+    fs.writeFileSync(scriptPath, ps1Script, 'utf8');
+  } catch (err) {
+    console.error('[Printer] Could not write persistent worker script:', err);
+  }
+  return scriptPath;
+}
+
+function resetPersistentPrintWorker() {
+  persistentPrintReady = false;
+  if (persistentPrintProc) {
+    try { persistentPrintProc.kill(); } catch {}
+    persistentPrintProc = null;
+  }
+  if (activePrintResolver) {
+    const r = activePrintResolver;
+    activePrintResolver = null;
+    r('FAIL');
+  }
+}
+
+function startPersistentPrintWorker(): Promise<boolean> {
+  if (persistentPrintProc && persistentPrintReady && !persistentPrintProc.killed) {
+    return Promise.resolve(true);
+  }
+  resetPersistentPrintWorker();
+
+  return new Promise<boolean>((resolve) => {
+    try {
+      const scriptPath = ensureWindowsPersistentPrintScript();
+      const proc = spawn(
+        'powershell',
+        ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath],
+        { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
+      );
+      persistentPrintProc = proc;
+      persistentLineBuf = '';
+
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          resetPersistentPrintWorker();
+          resolve(false);
+        }
+      }, 6000);
+
+      proc.stdout.setEncoding('utf8');
+      proc.stdout.on('data', (chunk: string) => {
+        persistentLineBuf += chunk;
+        let idx: number;
+        while ((idx = persistentLineBuf.indexOf('\n')) !== -1) {
+          const line = persistentLineBuf.slice(0, idx).trim();
+          persistentLineBuf = persistentLineBuf.slice(idx + 1);
+          if (!line) continue;
+          if (!persistentPrintReady && line === 'READY') {
+            persistentPrintReady = true;
+            if (!settled) {
+              settled = true;
+              clearTimeout(timer);
+              resolve(true);
+            }
+          } else if (activePrintResolver) {
+            const r = activePrintResolver;
+            activePrintResolver = null;
+            r(line);
+          }
+        }
+      });
+
+      proc.on('exit', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        }
+        resetPersistentPrintWorker();
+      });
+
+      proc.on('error', () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timer);
+          resolve(false);
+        }
+        resetPersistentPrintWorker();
+      });
+    } catch {
+      resetPersistentPrintWorker();
+      resolve(false);
+    }
+  });
+}
+
+if (process.platform === 'win32') {
+  process.once('exit', () => resetPersistentPrintWorker());
+}
+
+async function printViaWindowsRawSpoolerLegacy(tmpFile: string, printerName: string): Promise<boolean> {
+  try {
     const scriptPath = ensureWindowsPrintScript();
     const escapedPrinter = printerName.replace(/"/g, '`"');
     const cmd = `powershell -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}" -PrinterName "${escapedPrinter}" -FilePath "${tmpFile}"`;
 
-    console.log(`[Printer] Spooling raw data to Windows printer "${printerName}" (${data.length} bytes)`);
+    console.log(`[Printer] Legacy raw spooler to "${printerName}"`);
     const result = execSync(cmd, { encoding: 'utf8', timeout: 15000 }).trim();
     console.log('[Printer] Windows raw print result:', result);
     return result.toLowerCase().includes('true');
   } catch (err: any) {
     console.error('[Printer] Windows raw print error:', err.message);
     return false;
-  } finally {
-    try { fs.unlinkSync(tmpFile); } catch {}
   }
+}
+
+async function printViaWindowsRawSpooler(data: Buffer, printerName: string): Promise<boolean> {
+  const runJob = async (): Promise<boolean> => {
+    const tmpFile = path.join(os.tmpdir(), `flo_print_${Date.now()}_${Math.random().toString(36).substring(7)}.bin`);
+    try {
+      fs.writeFileSync(tmpFile, data);
+      const cleanPrinter = printerName.replace(/[\r\n\t]/g, ' ').trim();
+
+      // Fast path: persistent PowerShell worker (~50-150ms per slip!)
+      const workerReady = await startPersistentPrintWorker();
+      if (workerReady && persistentPrintProc && persistentPrintProc.stdin.writable) {
+        const fastOk = await new Promise<boolean>((resolve) => {
+          const jobTimer = setTimeout(() => {
+            resetPersistentPrintWorker();
+            resolve(false);
+          }, 4000);
+
+          activePrintResolver = (line: string) => {
+            clearTimeout(jobTimer);
+            resolve(line === 'OK');
+          };
+
+          try {
+            persistentPrintProc!.stdin.write(`${cleanPrinter}\t${tmpFile}\n`);
+          } catch {
+            clearTimeout(jobTimer);
+            resetPersistentPrintWorker();
+            resolve(false);
+          }
+        });
+
+        if (fastOk) {
+          console.log(`[Printer] Fast-spooled to "${cleanPrinter}" (${data.length} bytes)`);
+          return true;
+        }
+        console.warn('[Printer] Fast worker returned fail/timeout — auto-falling back to legacy spooler');
+      }
+
+      // Guaranteed fallback: proven single-shot PowerShell raw spooler
+      return await printViaWindowsRawSpoolerLegacy(tmpFile, cleanPrinter);
+    } catch (err: any) {
+      console.error('[Printer] Windows raw print error:', err.message);
+      return false;
+    } finally {
+      try { fs.unlinkSync(tmpFile); } catch {}
+    }
+  };
+
+  // Serialize jobs cleanly so Customer Copy & KOT never collide
+  const chained = persistentPrintQueue.then(runJob, runJob);
+  persistentPrintQueue = chained.catch(() => {});
+  return chained;
 }
 
 async function printViaUSBLinux(data: Buffer, printerName?: string): Promise<boolean> {

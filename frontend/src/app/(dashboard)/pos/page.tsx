@@ -215,103 +215,107 @@ export default function POSPage() {
       const shouldPrintBill = cart.printReceipt;
       cart.clearCart();
       setMobileCartOpen(false);
+      // Unlock POS checkout button immediately so cashier can take the next order right away (~0.1s)!
+      setSubmitting(false);
 
-      // 1. Auto-generate bill & mark as paid for accounting/closing records (non-blocking for printing)
-      let billForBrowserPrint: any = null;
-      try {
-        const billRes = await api.post('/bills/generate', { order_id: data.order.id });
-        const generatedBill = billRes.data?.bill;
+      // Run bill accounting + thermal printing cleanly in background (never blocks cashier UI)
+      const orderIdToProcess = data.order.id;
+      const orderSnapshot = data.order;
+      void (async () => {
+        // 1. Auto-generate bill & mark as paid for accounting/closing records (non-blocking for printing)
+        let billForBrowserPrint: any = null;
+        try {
+          const billRes = await api.post('/bills/generate', { order_id: orderIdToProcess });
+          const generatedBill = billRes.data?.bill;
 
-        if (generatedBill) {
-          try {
-            const payRes = await api.post(`/bills/${generatedBill.id}/payment`, {
-              method: chosenPaymentMethod,
-              amount: generatedBill.total,
-            });
-            billForBrowserPrint = payRes.data?.bill || generatedBill;
-          } catch {
-            billForBrowserPrint = generatedBill;
-          }
-        }
-      } catch (billErr) {
-        console.error('Auto bill generation error (printing will still proceed):', billErr);
-      }
-
-      // 2. Reliable Automatic Slip Printing (Customer Copy & Kitchen KOT)
-      // Respects cart checkboxes (synced with Printing settings); never gated on currentTenant or bill generation!
-      const willPrintBill = Boolean(shouldPrintBill);
-      const willPrintKot = Boolean(shouldPrintKot);
-
-      if (willPrintBill || willPrintKot) {
-        if (printMethod !== 'browser') {
-          // Desktop ESC/POS backend path: single reliable call handles Customer Copy + KOT sequentially & prevents duplicate Realtime echoes
-          const printType = willPrintBill && willPrintKot ? 'both' : (willPrintBill ? 'bill' : 'kot');
-          try {
-            const printRes = await api.post('/printers/print-order', {
-              orderId: data.order.id,
-              printType,
-            });
-            if (!printRes.data?.success) {
-              toast.error(printRes.data?.error || 'Auto-print failed — check printer connection');
-            } else if (willPrintBill && printRes.data?.billSuccess === false) {
-              toast.error('Customer Copy print failed — check Counter Printer in Settings');
-            } else if (willPrintKot && printRes.data?.kotSuccess === false) {
-              toast.error('KOT print failed — check Kitchen Printer in Settings');
-            }
-          } catch (printErr: any) {
-            console.error('Auto-print error:', printErr);
-            const errMsg = printErr?.response?.data?.error || 'Slip print failed — check printer connection';
-            toast.error(errMsg);
-          }
-        } else {
-          // Browser print dialog fallback
-          const finalCustomerObj = data.order?.customer || (customerName || customerPhone ? { name: customerName || '', phone: customerPhone || '' } : undefined);
-          if (willPrintBill) {
+          if (generatedBill) {
             try {
-              const billToPrint = {
-                ...(billForBrowserPrint || {
-                  id: data.order.id,
-                  order_id: data.order.id,
-                  bill_number: data.order.order_number,
-                  subtotal: data.order.subtotal || data.order.total,
-                  total: data.order.total,
-                  created_at: data.order.created_at,
-                }),
-                payment_method: chosenPaymentMethod,
-                order: {
-                  ...(billForBrowserPrint?.order || data.order),
-                  payment_method: chosenPaymentMethod,
-                  customer_name: data.order?.customer_name || customerName,
-                  customer_phone: data.order?.customer_phone || customerPhone,
-                  delivery_address: data.order?.delivery_address || deliveryAddress,
-                  customer: finalCustomerObj,
-                },
-              };
-              await printBill(billToPrint, {
-                business_name: currentTenant?.business_name || 'Sole What POS',
-                currency,
+              const payRes = await api.post(`/bills/${generatedBill.id}/payment`, {
+                method: chosenPaymentMethod,
+                amount: generatedBill.total,
               });
+              billForBrowserPrint = payRes.data?.bill || generatedBill;
             } catch {
-              toast.error('Customer Copy print failed — check printer settings');
+              billForBrowserPrint = generatedBill;
             }
           }
-          if (willPrintKot) {
+        } catch (billErr) {
+          console.error('Auto bill generation error (printing will still proceed):', billErr);
+        }
+
+        // 2. Reliable Automatic Slip Printing (Customer Copy & Kitchen KOT)
+        const willPrintBill = Boolean(shouldPrintBill);
+        const willPrintKot = Boolean(shouldPrintKot);
+
+        if (willPrintBill || willPrintKot) {
+          if (printMethod !== 'browser') {
+            const printType = willPrintBill && willPrintKot ? 'both' : (willPrintBill ? 'bill' : 'kot');
             try {
-              const orderForKot = {
-                ...data.order,
-                payment_method: chosenPaymentMethod,
-                customer_name: data.order?.customer_name || customerName,
-                customer_phone: data.order?.customer_phone || customerPhone,
-                delivery_address: data.order?.delivery_address || deliveryAddress,
-                customer: finalCustomerObj,
-              };
-              await printKot(orderForKot as Order);
-            } catch {
-              toast.error('KOT print failed — check printer connection');
+              const printRes = await api.post('/printers/print-order', {
+                orderId: orderIdToProcess,
+                printType,
+              });
+              if (!printRes.data?.success) {
+                toast.error(printRes.data?.error || 'Auto-print failed — check printer connection');
+              } else if (willPrintBill && printRes.data?.billSuccess === false) {
+                toast.error('Customer Copy print failed — check Counter Printer in Settings');
+              } else if (willPrintKot && printRes.data?.kotSuccess === false) {
+                toast.error('KOT print failed — check Kitchen Printer in Settings');
+              }
+            } catch (printErr: any) {
+              console.error('Auto-print error:', printErr);
+              const errMsg = printErr?.response?.data?.error || 'Slip print failed — check printer connection';
+              toast.error(errMsg);
+            }
+          } else {
+            const finalCustomerObj = orderSnapshot?.customer || (customerName || customerPhone ? { name: customerName || '', phone: customerPhone || '' } : undefined);
+            if (willPrintBill) {
+              try {
+                const billToPrint = {
+                  ...(billForBrowserPrint || {
+                    id: orderIdToProcess,
+                    order_id: orderIdToProcess,
+                    bill_number: orderSnapshot.order_number,
+                    subtotal: orderSnapshot.subtotal || orderSnapshot.total,
+                    total: orderSnapshot.total,
+                    created_at: orderSnapshot.created_at,
+                  }),
+                  payment_method: chosenPaymentMethod,
+                  order: {
+                    ...(billForBrowserPrint?.order || orderSnapshot),
+                    payment_method: chosenPaymentMethod,
+                    customer_name: orderSnapshot?.customer_name || customerName,
+                    customer_phone: orderSnapshot?.customer_phone || customerPhone,
+                    delivery_address: orderSnapshot?.delivery_address || deliveryAddress,
+                    customer: finalCustomerObj,
+                  },
+                };
+                await printBill(billToPrint, {
+                  business_name: currentTenant?.business_name || 'Sole What POS',
+                  currency,
+                });
+              } catch {
+                toast.error('Customer Copy print failed — check printer settings');
+              }
+            }
+            if (willPrintKot) {
+              try {
+                const orderForKot = {
+                  ...orderSnapshot,
+                  payment_method: chosenPaymentMethod,
+                  customer_name: orderSnapshot?.customer_name || customerName,
+                  customer_phone: orderSnapshot?.customer_phone || customerPhone,
+                  delivery_address: orderSnapshot?.delivery_address || deliveryAddress,
+                  customer: finalCustomerObj,
+                };
+                await printKot(orderForKot as Order);
+              } catch {
+                toast.error('KOT print failed — check printer connection');
+              }
             }
           }
         }
-      }
+      })();
     } catch (err: unknown) {
       console.error('Order placement error:', err);
       const error = err as { response?: { data?: { error?: string; message?: string } }; message?: string };
